@@ -1,0 +1,490 @@
+## Key callables, Tasks 1 to 30
+
+This document explains the 30 final task orchestrators of the research pipeline in the `functional_representation_of_credit_behavior_for_probability_of_default_modeling_draft.ipynb` notebook, one per task, in notebook order. Each task cell ends with one orchestrator. It validates its arguments, calls the step callables of its task in a fixed order, writes the artefacts of the task and returns the result.
+
+Twenty-nine orchestrators are named `run_task_N`. The other one, `orchestrate_end_to_end` in Task 28, is the top-level entry point of the study: it runs Tasks 1 to 27 from the seven raw tables. Step callables and private helpers are described inside their parent task.
+
+Python implementation author: **CS Chirinda**.
+
+**Sources.** Each entry is based on the orchestrator's signature and docstring, the step callables it calls, and the configuration dictionary `STUDY_CONFIG`. The methodological standard is the paper: Brunholm, Højgaard, Nielsen and Sauri (2026), *A Functional Representation of Credit Behavior for Probability of Default Modeling*, arXiv:2610.07888v1. Quotations come from that source, and equation numbers are the paper's own: (1) to (19) in the main text, (B.1) to (B.4) in Appendix B, and Algorithm 1.
+
+**How the 30 tasks fit together.** The paper asks whether the movements of a borrower's accounts inside each month help to predict default, beyond the month-end figures that banks normally use. It rebuilds each borrower's daily history from account type, balance and credit limit, treats that history as a curve, and feeds the curves into a logistic regression.
+
+- Tasks 1–4: record the environment, check the configuration, validate the seven raw tables and cleanse them.
+- Tasks 5–8: label defaults, draw sampling dates, split the borrowers and validate the banking-day calendar.
+- Tasks 9–12: rebuild the three basic processes and derive the five credit behavior variables.
+- Tasks 13–15: move every history to a common time axis, limit extreme values and build the 50 scalar features.
+- Tasks 16–18: turn trajectories into spline curves and estimate the functional logistic regression.
+- Tasks 19–21: select and fit the logistic, XGBoost and functional models.
+- Tasks 22–23: test the coefficient functions and draw their bootstrap bands.
+- Tasks 24–27: compare the models on the test set, isolate the intra-monthly information and apply the frozen models to later data.
+- Tasks 28–30: run the pipeline end to end, check its robustness and assemble the tables, figures and verification report.
+
+**Execution order.** Task numbers are not the running order. The calendar (Task 8) comes before the sampling dates (Task 6), and those come before the labels (Task 5), because a label depends on its sampling date. Variable selection (Task 21) comes before the final functional fit (Task 18).
+
+**Format of each entry.** Inputs, Process, Outputs, Transformation (how input data become output data), Research role (the element of the paper the callable implements, with a quotation), Equations, and Implementation distinction (a choice the code makes that the paper leaves open, or a limit on what the result shows).
+
+**Notation.** Borrower $l$, account $k$, date $t$, sampling date $T_{l}$, default label $Y_{l}$. $A_{k,l}(t)$, $B_{k,l}(t)$ and $C_{k,l}(t)$ are the type, balance and credit limit of an account. $\mathcal{L}$, $\mathcal{U}$, $\mathcal{O}$, $\mathcal{G}$ and $\mathcal{R}$ are available funds, utilization rate, overdraft, gearing and relative overdraft. $M$ is the lookback in months, $m$ a month inside it and $k_{m}$ the number of banking days in that month. A *branch* is one functional variable: a credit variable, an aggregation level, a lookback, a basis type and a value of the smoothing parameter $\lambda_{X}$.
+
+**Data boundary.** The published figures are comparison targets stored in `STUDY_CONFIG`. No orchestrator returns them as computed results. The paper's data are proprietary to Nykredit, so the notebook ships with 380 invented example borrowers. Its estimates therefore show that the code runs; they are not evidence about real borrowers.
+
+### Task 1 — `run_task_1`
+
+- **Inputs**: `study_config` (the study configuration), `workspace_root` (the folder that receives every artefact).
+- **Process**: `collect_environment_provenance_task_1` records the Python, library and linear-algebra versions and confirms that `torch` is absent; `register_seed_generators_task_1` creates one random generator each for sampling, splitting and bootstrapping; `initialize_directories_and_registry_task_1` creates the folders and the audit log and hashes the configuration.
+- **Outputs**: the provenance dictionary, also stored as `outputs/registry/provenance.json`, with versions, seeds, `config_hash` and `config_schema_version`.
+- **Transformation**: a configuration mapping and a running interpreter become a stored record and one digest that later artefacts carry.
+- **Research role**: makes the paper's random steps repeatable, such as the "randomly assigned end-of-month sampling time" and the division of borrowers "randomly into three datasets".
+- **Equations**: the configuration digest that ties every artefact to its settings:
+
+$$
+h=\mathrm{SHA256}\left(\mathrm{JSON}_{\mathrm{sorted}}(\text{configuration})\right).
+$$
+
+- **Implementation distinction**: the paper states no seeds. All three are set to 42, and XGBoost reuses the split seed.
+
+### Task 2 — `run_task_2`
+
+- **Inputs**: `study_config`, `workspace_root`, optional `task_1_output`.
+- **Process**: `validate_equation_census_task_2` checks that every equation of the paper maps to existing parameters; `validate_numerical_coherence_task_2` checks eight numerical identities; `freeze_and_hash_config_task_2` makes the configuration read-only and confirms its Task 1 digest.
+- **Outputs**: `config_hash`, `registry_dir`, `frozen_config`, `verification_targets_schema`, `equation_census`, `numerical_coherence`.
+- **Transformation**: an editable dictionary becomes a read-only one, together with a report that covers 24 equations and Algorithm 1.
+- **Research role**: enforces the paper's stated design, including "1,500 refits of the model on resamples of the training data" and variables "winsorized at their 2% and 98% percentiles".
+- **Equations**: two of the identities, the split of the development sample and the number of scalar features:
+
+$$
+73152+31352+25285=129789,\qquad 5\times 2\times 5=50.
+$$
+
+- **Implementation distinction**: a failed identity stops the run before the configuration is frozen, so no estimate can rest on inconsistent settings.
+
+### Task 3 — `run_task_3`
+
+- **Inputs**: `study_config`, `raw_tables` (transactions `TX`, accounts `ACC`, credit-limit events `CLM`, borrowers `BOR`, household memberships `HHD`, defaults `DEF`, calendar `CAL`), `outputs_dir`, optional `task_1_result`.
+- **Process**: `validate_schema_task_3` checks columns, types and missing values; `validate_referential_and_domains_task_3` checks keys, codes and quantities; `validate_scd2_and_calendar_task_3` checks the dated versions of accounts and memberships, and the calendar.
+- **Outputs**: one consolidated report, also stored as `data_validation.json`.
+- **Transformation**: the seven tables are read and never altered. They become a pass or fail record per check.
+- **Research role**: verifies the data the paper describes: "all transactions of retail borrowers of Nykredit, enriched with information regarding the borrowers accounts, the borrowers themselves, and a default flag".
+- **Equations**: the continuity condition on consecutive versions $v$ of an account, each valid on a half-open interval:
+
+$$
+\mathrm{validto}_{v}=\mathrm{validfrom}_{v+1},\qquad \mathrm{validfrom}_{v}\lt\mathrm{validto}_{v}.
+$$
+
+- **Implementation distinction**: transactions per borrower, accounts per borrower and the default rate are compared with expected values as diagnostics only. A deviation there is a warning; a broken key or calendar stops the run.
+
+### Task 4 — `run_task_4`
+
+- **Inputs**: `study_config`, `workspace_root`, `raw_tables`, optional `task_1_state`.
+- **Process**: `coerce_filter_sort_tables_task_4` sets types, keeps confirmed and reversed transactions and sorts them; `deduplicate_and_convert_currency_task_4` removes exact duplicates and converts amounts to kroner; `diagnose_cleansed_tables_task_4` reports summary checks.
+- **Outputs**: `clean_tables`, `cleansing_log`, `cleansing_summary`, `output_files`.
+- **Transformation**: raw tables become seven typed, duplicate-free tables stored as Parquet, with every removed row counted.
+- **Research role**: prepares the ledger behind the balance process, for which the paper notes that "At every transaction, the balance of the account is updated".
+- **Equations**: the currency conversion of transaction $i$, with exchange rate $e_{i}$ into Danish kroner:
+
+$$
+a_{i}^{\mathrm{DKK}}=a_{i}\thinspace e_{i},\qquad e_{i}=1\ \text{for DKK rows without a stated rate}.
+$$
+
+- **Implementation distinction**: both sides of a reversed transaction are kept, so that they cancel in the balance. The share of transactions booked in the nightly batch window is reported, not corrected.
+
+### Task 5 — `run_task_5`
+
+- **Inputs**: `def_df` (cleansed default events), `cohort_with_t_df` (borrowers with sampling date `T_l` from Task 6), `study_config`, `output_dir`, optional `cohort_membership_df`, `overrides`, `task_1_output`.
+- **Process**: `build_forward_labels_task_5` looks for a default event in the following 12 months; `apply_target_semantics_task_5` removes borrowers who had already defaulted at the sampling date; `compute_label_diagnostics_task_5` reports default rates and criteria.
+- **Outputs**: `labels`, `cohort_defaulted_at_T`, `diagnostics`.
+- **Transformation**: dated default events become one zero-or-one label per borrower.
+- **Research role**: implements the default flag: "if any of the criteria in Section 2.1 are met within the next 12 months, the borrower is considered to be in default".
+- **Equations**: with $t_{D}$ the date of a default event of borrower $l$:
+
+$$
+Y_{l}=\begin{cases}1, \quad \text{if some}\ t_{D}\ \text{satisfies}\ T_{l}\lt t_{D}\le T_{l}+12\ \text{months}\cr 0, \quad \text{otherwise}\end{cases}
+$$
+
+- **Implementation distinction**: the lender's own default events are used, because the paper does not give thresholds for every criterion. A later cure does not change the label.
+
+### Task 6 — `run_task_6`
+
+- **Inputs**: `study_config`, `raw_tables`, `output_dir`, `dev_borrower_ids`, `oot_borrower_ids`, optional outputs of Tasks 1, 3 and 5.
+- **Process**: `enumerate_eligible_month_ends_task_6` lists the last banking day of each month in a window; one is drawn at random per borrower; `apply_cohort_retention_task_6` applies the retention rule; `validate_oot_label_horizon_task_6` confirms that the data reach far enough to label the later sample.
+- **Outputs**: paths of the retained and excluded cohorts for both periods, `sampling_draws_path`, `diagnostics`.
+- **Transformation**: a list of borrowers becomes two cohorts, development and out-of-time, each with one sampling date per borrower.
+- **Research role**: implements the restriction to "borrowers with a minimum of 12 months of loan history from a randomly assigned end-of-month sampling time".
+- **Equations**: the retention rule, with loan origination $t_{0,l}$, departure date $t_{E,l}$ and first default $t_{D,l}$ (a missing date counts as infinity):
+
+$$
+T_{l}-t_{0,l}\ge 12\ \text{months},\qquad T_{l}\le t_{E,l},\qquad t_{D,l}\gt T_{l}.
+$$
+
+- **Implementation distinction**: the paper does not name the distribution of the sampling date. The code draws uniformly over all eligible month-ends, with separate generators for the two periods.
+
+### Task 7 — `run_task_7`
+
+- **Inputs**: `study_config`, `cohort_dev` (the development cohort), `output_dir`, optional `task_1_output`.
+- **Process**: `assign_development_split_task_7` shuffles the borrowers once and assigns roles; `assert_role_access_task_7` and `role_guard_task_7` stop any callable that receives a role it may not read; a final step records the layout of the bootstrap.
+- **Outputs**: `split_assignment` and its path, `split_summary`, `bootstrap_metadata`, further artefact paths, `config_hash`.
+- **Transformation**: one cohort becomes three disjoint sets with exact sizes.
+- **Research role**: implements the division into "training (73,152 borrowers), validation (31,352 borrowers) and test (25,285 borrowers)".
+- **Equations**: the three sets partition the development cohort $\mathcal{D}$:
+
+$$
+\mathcal{D}=\mathcal{D}_{\mathrm{train}}\cup\mathcal{D}_{\mathrm{val}}\cup\mathcal{D}_{\mathrm{test}},\qquad \mathcal{D}_{a}\cap\mathcal{D}_{b}=\emptyset\ \ (a\ne b).
+$$
+
+- **Implementation distinction**: the split is not stratified by default status, because the paper only says that it is random. A breach of the role rules raises `LeakageError`.
+
+### Task 8 — `run_task_8`
+
+- **Inputs**: `study_config`, `workspace_root`, `cal_clean_path` (the cleansed calendar), `registry_dir`, optional `task_1_result`.
+- **Process**: `validate_calendar_coverage_task_8` checks the date range and the Danish holidays; `validate_banking_day_invariants_task_8` recounts the banking days of every month; `build_calendar_lookups_task_8` stores the lookup tables.
+- **Outputs**: `calendar_schema_version`, `month_bd_counts`, `data_validation_report`, `calendar_lookup_path`, `month_bd_list_path`.
+- **Transformation**: a daily calendar becomes, for each month, an ordered list of banking days and their count.
+- **Research role**: supplies the grid behind the paper's observation that the monthly number of observations varies "between 19 and 23 in the data".
+- **Equations**: the count of banking days in month $m$ and the position of day $d$ inside it:
+
+$$
+k_{m}=\sum_{d\in m}\mathbf{1}_{\lbrace d\ \text{is a banking day}\rbrace},\qquad j(d)=\sum_{u\in m,\ u\le d}\mathbf{1}_{\lbrace u\ \text{is a banking day}\rbrace},\qquad 19\le k_{m}\le 23.
+$$
+
+- **Implementation distinction**: a month with fewer than 19 banking days is accepted only when the holiday calendar explains it. The abolition of the Great Prayer Day holiday from 2024 is checked explicitly.
+
+### Task 9 — `run_task_9`
+
+- **Inputs**: `study_config`, `input_dir` (cleansed tables), `output_dir`, `window_start`, `window_end`, `task_1_context`.
+- **Process**: `reconstruct_account_types_task_9`, `reconstruct_balance_task_9` and `reconstruct_credit_limits_task_9` rebuild the three processes for each account and banking day; `compute_account_counts_task_9` counts the open accounts of each borrower.
+- **Outputs**: `primitives_A`, `primitives_B`, `primitives_C`, `n_l_by_borrower`, their paths, `diagnostics`, `config_hash`.
+- **Transformation**: irregular events (transactions, limit changes, account versions) become end-of-day values on a banking-day grid.
+- **Research role**: implements the paper's three basic processes, with "all paths to being observed at the end of every banking day".
+- **Equations**: with opening balance $B_{k,l}^{0}$, transaction amounts $a_{i}$, their effective banking days $d_{i}$ and the last limit event $e(t)$ on or before $t$:
+
+$$
+B_{k,l}(t)=B_{k,l}^{0}+\sum_{i:\ t_{\mathrm{open}}\lt d_{i}\le t}a_{i},\qquad C_{k,l}(t)=C_{e(t)}.
+$$
+
+- **Implementation distinction**: weekend and holiday transactions move to the next banking day. The credit limit is zero before the first limit event, and a closed account keeps its closing balance.
+
+### Task 10 — `run_task_10`
+
+- **Inputs**: `study_config`, `input_dir` (the Task 9 files), `output_dir`, `task_1_context`.
+- **Process**: `compute_available_funds_task_10`, `compute_utilization_rate_task_10` and `compute_overdraft_task_10` apply Equations (1), (2) and (3) in that order; an audit then checks the opening of loan accounts.
+- **Outputs**: `L_path`, `U_path`, `O_path`, `diagnostics`.
+- **Transformation**: three basic values per account and day become three credit variables per account and day.
+- **Research role**: implements the "three variables that are typically of interest in PD models".
+- **Equations**: Equations (1) to (3):
+
+$$
+\begin{aligned}
+\mathcal L_{k,l}(t)&=B_{k,l}(t)+C_{k,l}(t),\cr
+\mathcal U_{k,l}(t)&=\mathbf 1_{\lbrace A_{k,l}(t)=2\rbrace}\max\left(\frac{-B_{k,l}(t)}{C_{k,l}(t)},0\right),\cr
+\mathcal O_{k,l}(t)&=\min\left(\mathcal L_{k,l}(t),0\right).
+\end{aligned}
+$$
+
+- **Implementation distinction**: the paper does not define utilization when the credit limit is zero. The code sets it to zero and logs how often this happens.
+
+### Task 11 — `run_task_11`
+
+- **Inputs**: `study_config`, `input_dir`, `output_dir`, `registry_dir`, `window_start`, `window_end`, `task_1_context`.
+- **Process**: `aggregate_borrower_task_11` sums the open accounts of each borrower; `aggregate_household_task_11` sums the borrowers who belong to a household on each date; `validate_aggregation_consistency_task_11` recounts both levels independently.
+- **Outputs**: `agg_borrower_path`, `agg_household_path`, `agg_consistency_path`.
+- **Transformation**: account-day rows become borrower-day rows, then household-day rows.
+- **Research role**: implements Equation (4) and its household version, which the paper needs because transfers between own accounts create "the illusion of spending while capital never leaves the borrower (household)".
+- **Equations**: Equation (4), and the household sum over the members $H_{h}(t)$ of household $h$ on date $t$:
+
+$$
+\mathcal{L}_{l}(t)=\sum_{k=1}^{n_{l}(t)}\mathcal{L}_{k,l}(t),\qquad \mathcal{L}_{h}(t)=\sum_{l\in H_{h}(t)}\mathcal{L}_{l}(t).
+$$
+
+- **Implementation distinction**: the paper describes the household sum in words only. The code follows membership through time, so a borrower counts towards a household only while the membership is valid.
+
+### Task 12 — `run_task_12`
+
+- **Inputs**: `agg_borrower`, `agg_household`, `sampling_times` (sampling date per borrower or household), `intermediate_dir`, `registry_dir`, optional `task_1_outputs`.
+- **Process**: `compute_gearing_task_12` applies Equation (5) with a floor; `compute_relative_overdraft_task_12` applies Equation (6); `combine_constructors_and_emit_diagnostics_task_12` joins the two and keeps the 12 months before the sampling date.
+- **Outputs**: `constructors`, `diagnostics`, `artifacts`.
+- **Transformation**: aggregated funds, credit and overdraft become two ratios per borrower or household and day.
+- **Research role**: implements the two variables "only defined at aggregated levels, namely the gearing of the customer and the relative overdraft".
+- **Equations**: Equation (5) with the Section 4 floor of 1,000 DKK, and Equation (6):
+
+$$
+\mathcal{G}_{l}(t)=\frac{C_{l}(t)}{\max\left(\mathcal{L}_{l}(t),1000\right)},\qquad \mathcal{R}_{l}(t)=\frac{\mathcal{O}_{l}(t)}{C_{l}(t)}\le 0.
+$$
+
+- **Implementation distinction**: the floor applies only inside the gearing ratio; available funds themselves stay unchanged. Relative overdraft is set to zero when there is no credit limit.
+
+### Task 13 — `run_task_13`
+
+- **Inputs**: `study_config`, `calendar_df`, `cohort_df`, `aggregate_df` (the five variables at both levels), `household_map_df`, `output_dir`, optional `month_bd_list` and outputs of Tasks 1, 3, 6, 8 and 11.
+- **Process**: `build_trajectory_index_task_13` lists the banking days of each lookback window; `compute_relative_time_task_13` gives each day its relative time; `assemble_trajectories_task_13` attaches the values.
+- **Outputs**: `traj_index_paths`, `tau_path`, `trajectory_paths` (one file per lookback of 3, 6, 9 and 12 months).
+- **Transformation**: calendar dates become coordinates in $(0,M]$, on which the last banking day of month $m$ always sits at $m$.
+- **Research role**: implements Algorithm 1, a time axis "on which the last banking day of the month is the same coordinate for every borrower".
+- **Equations**: Equation (18), applied for each month $m=1,\dots,M$ from the earliest to the most recent:
+
+$$
+\tau_{j}^{(m)}=\frac{j}{k_{m}}+(m-1),\quad j=1,\dots,k_{m},\qquad \tau_{k_{m}}^{(m)}=m.
+$$
+
+- **Implementation distinction**: month $M$ is the month that contains the sampling date. Missing or non-finite values are dropped and never filled.
+
+### Task 14 — `run_task_14`
+
+- **Inputs**: `study_config`, `aggregate_df`, `cohort_df`, `split_assignment`, `trajectories_by_m`, `output_dir`, optional outputs of Tasks 1, 7, 12 and 13.
+- **Process**: `compute_winsor_thresholds_task_14` computes the percentiles; `apply_winsorization_task_14` limits every trajectory value to them; `audit_winsorization_leakage_task_14` confirms that only training borrowers set the limits.
+- **Outputs**: `thresholds_payload`, `winsorized_by_m`, `paths`, `audit`.
+- **Transformation**: each trajectory value below the lower limit or above the upper limit is replaced by that limit.
+- **Research role**: implements the rule that percentiles "are computed on the training data only and applied unchanged to the validation, test, and OOT data".
+- **Equations**: for each variable and level, with $q_{p}$ the $p$-quantile of $X_{l}(T_{l})$ over training borrowers:
+
+$$
+X_{l}^{w}(\tau)=\max\left(q_{0.02},\min\left(X_{l}(\tau),q_{0.98}\right)\right).
+$$
+
+- **Implementation distinction**: there is one pair of limits per variable and level, taken at the sampling dates. They are never computed separately for each point in time.
+
+### Task 15 — `run_task_15`
+
+- **Inputs**: `study_config`, `cohort_df`, `trajectories_wins_by_m` (the winsorized trajectories), `output_dir`, optional outputs of Tasks 1, 6, 11, 13 and 14.
+- **Process**: `compute_scalar_averages_task_15` averages the month-end values for the four lookbacks; `compute_scalar_snapshot_m0_task_15` takes the value at the sampling date; `assemble_scalar_features_task_15` joins and checks the columns.
+- **Outputs**: `scalar_features` (50 columns, one row per borrower), `output_paths`, `schema` and the feature and borrower counts.
+- **Transformation**: each trajectory becomes one number per lookback; everything between month-ends is discarded.
+- **Research role**: builds the inputs of the two benchmark models: "five variables at two aggregation levels (borrower and household), this yields 50 scalar features".
+- **Equations**: Equation (19) and its special case:
+
+$$
+\bar{X}_{l}^{(M)}=\frac{1}{M}\sum_{m=1}^{M}X_{l}\left(\tau_{k_{m}}^{(m)}\right),\quad M\in\lbrace 3,6,9,12\rbrace,\qquad \bar{X}_{l}^{(0)}=X_{l}(T_{l}).
+$$
+
+- **Implementation distinction**: the snapshot is the value at the sampling date, not an average. The code confirms that it is the same in all four lookback files.
+
+### Task 16 — `run_task_16`
+
+- **Inputs**: `trajectories` (winsorized, by lookback), `candidate_branches`, `output_dir`, `study_config`, `task_1_output`.
+- **Process**: for each borrower and branch, `build_borrower_basis_task_16` builds the spline basis, `compute_roughness_matrix_task_16` its roughness matrix, and a penalized least-squares solver the coefficients.
+- **Outputs**: `k_by_borrower_path`, `cond_number_per_branch_path`, `branch_results` (one entry per branch, with the path of its coefficients).
+- **Transformation**: a trajectory with $m_{i}$ observations becomes a vector of $K_{i}$ spline coefficients: $K_{i}=m_{i}+2$ for cubic splines and $K_{i}=M$ for mean splines.
+- **Research role**: implements the first estimation step, which fits the observations "to the spline basis via penalized least squares".
+- **Equations**: the Cox–de Boor recursion (11), which starts from the indicator functions of Equation (10), and the solution of Equation (12), with $\Phi_{rk}=\phi_{k}(t_{i,r})$ and $R_{kl}=\int_{\mathcal{T}}\phi_{k}''(s)\phi_{l}''(s)\thinspace\mathrm{d}s$:
+
+$$
+\phi_{k,q}(s)=\frac{s-\xi_{k}}{\xi_{k+q-1}-\xi_{k}}\phi_{k,q-1}(s)+\frac{\xi_{k+q}-s}{\xi_{k+q}-\xi_{k+1}}\phi_{k+1,q-1}(s),\qquad \left(\Phi^{\top}\Phi+\lambda_{X}R\right)\hat{\mathbf{c}}_{i}=\Phi^{\top}\mathbf{X}_{i}.
+$$
+
+- **Implementation distinction**: the paper does not define mean splines. The code uses one indicator function per month, so each coefficient is the mean of that month. $K_{i}$ varies between borrowers.
+
+### Task 17 — `run_task_17`
+
+- **Inputs**: `task_16_output`, `trajectories`, `study_config`, `task_1_output`, `output_dir`, optional `selected_branch_ids`.
+- **Process**: `build_coefficient_basis_task_17` builds the five functions that will carry the coefficient curve; `compute_cross_gram_task_17` integrates their products with the trajectory basis; `project_covariates_task_17` multiplies the result by the spline coefficients.
+- **Outputs**: paths of the knots, condition numbers, matrices and transformed covariates, and `branch_results`.
+- **Transformation**: a coefficient vector whose length varies by borrower becomes five numbers per branch for every borrower.
+- **Research role**: implements the reduction to "an ordinary logistic regression of" the default label on "transformed covariates".
+- **Equations**: the matrix defined between Equations (13) and (14), and Equation (14), with $L=5$:
+
+$$
+J_{lk}=\int_{\mathcal{T}}\varphi_{l}(s)\phi_{k}(s)\thinspace\mathrm{d}s,\qquad \tilde{\mathbf{x}}_{i}=\mathbf{J}_{i}\hat{\mathbf{c}}_{i}\in\mathbb{R}^{5},\qquad \eta_{i}\approx\alpha+\tilde{\mathbf{x}}_{i}^{\top}\mathbf{b}.
+$$
+
+- **Implementation distinction**: the matrix is specific to each borrower, because the trajectory basis is. The paper does not name the coefficient basis; the code uses cubic B-splines with one interior knot at the middle of the lookback.
+
+### Task 18 — `run_task_18`
+
+- **Inputs**: `study_config`, `task_1_output`, `output_dir`, and either the explicit training design, labels and knots or the outputs of Tasks 5, 7, 16 and 17.
+- **Process**: builds the roughness matrix of each branch; chooses the smoothing parameter $\lambda_{\beta}$ by restricted maximum likelihood (REML); maximizes the penalized likelihood by iteratively reweighted least squares; recovers the coefficient curves.
+- **Outputs**: `lambda_beta`, `alpha`, `b_vector`, `edf`, `beta_L_by_branch`, `reml_profile`, convergence details and artefact paths.
+- **Transformation**: training covariates and labels become an intercept, five coefficients per branch and one coefficient function per branch.
+- **Research role**: implements the second estimation step, "obtained by penalized iteratively reweighted least squares".
+- **Equations**: Equations (15), (16) and (17):
+
+$$
+\ell(\alpha,\mathbf{b})=\sum_{i=1}^{n}\left[Y_{i}\log\pi_{i}+(1-Y_{i})\log(1-\pi_{i})\right],\qquad \pi_{i}=\frac{1}{1+\exp(-\alpha-\tilde{\mathbf{x}}_{i}^{\top}\mathbf{b})},
+$$
+
+$$
+S_{kl}=\int_{\mathcal{T}}\varphi_{k}''(s)\varphi_{l}''(s)\thinspace\mathrm{d}s,\qquad \ell_{p}(\alpha,\mathbf{b})=\ell(\alpha,\mathbf{b})-\frac{1}{2}\lambda_{\beta}\mathbf{b}^{\top}\mathbf{S}\mathbf{b}.
+$$
+
+- **Implementation distinction**: one $\lambda_{\beta}$ is shared by all branches, and the intercept is not penalized. REML uses the Laplace approximation, as in Wood (2011).
+
+### Task 19 — `run_task_19`
+
+- **Inputs**: `scalar_features_df`, `labels_df`, `split_assignment_df`, `study_config`, `output_dir`, optional outputs of Tasks 1 and 5.
+- **Process**: `build_canonical_candidates_task_19` fixes the order of the 50 candidates; `run_forward_selection_task_19` adds one variable at a time; `fit_standard_logistic_task_19` fits the final model on the training set.
+- **Outputs**: `selected_variables`, `selection_trajectory`, `alpha`, `betas`, `pvalues`, `validation_auc`, `config_hash` and the selection settings.
+- **Transformation**: 50 scalar features and the labels become a short list of variables and an unpenalized logistic regression.
+- **Research role**: implements the "greedy forward selection over the 50 scalar candidates" behind Table 1.
+- **Equations**: with current set $\mathcal{S}$, the candidate added at each step and the condition for continuing:
+
+$$
+v^{\ast}=\arg\max_{v\notin\mathcal{S}}\mathrm{AUC}_{\mathrm{val}}(\mathcal{S}\cup\lbrace v\rbrace),\qquad \mathrm{AUC}_{\mathrm{val}}(\mathcal{S}\cup\lbrace v^{\ast}\rbrace)-\mathrm{AUC}_{\mathrm{val}}(\mathcal{S})\gt 0.0005.
+$$
+
+- **Implementation distinction**: ties go to the earliest candidate in the fixed order. Candidates that cannot be fitted are skipped and recorded.
+
+### Task 20 — `run_task_20`
+
+- **Inputs**: `scalar_features`, `labels`, `split_assignment`, `study_config`, `output_dir`, `workspace_root`, optional `task_1_output`.
+- **Process**: `build_xgboost_grid_task_20` lists 81 settings; `tune_xgboost_grid_task_20` scores each on the validation set; `select_xgboost_hyperparameters_task_20` picks the best; `fit_and_predict_xgboost_task_20` refits it on the training set and predicts.
+- **Outputs**: `selected_hyperparams`, `val_AUC_at_optimum`, `diagnostic_aucs`, `top_20_features`, and paths of the grid, model, predictions and feature importance.
+- **Transformation**: 50 features become a boosted-tree model and one default probability per borrower.
+- **Research role**: implements the machine-learning benchmark, which "receives all 50 scalar variables simultaneously and performs implicit variable selection through tree construction".
+- **Equations**: the search over depth, learning rate, subsample ratio and boosting rounds:
+
+$$
+\theta^{\ast}=\arg\max_{\theta\in\Theta}\mathrm{AUC}_{\mathrm{val}}(\theta),\qquad \Theta=\lbrace 4,6,8\rbrace\times\lbrace 0.01,0.05,0.1\rbrace\times\lbrace 0.7,0.8,1.0\rbrace\times\lbrace 200,500,1000\rbrace.
+$$
+
+- **Implementation distinction**: the paper names the four settings but not their values, so the grid is this implementation's choice. The validation set also decides when boosting stops early.
+
+### Task 21 — `run_task_21`
+
+- **Inputs**: `study_config`, `output_dir`, `task_1_output`, the labels and borrower identifiers of the three sets, and either `candidate_x_tilde` or the outputs of Tasks 16 and 17; optional `task_18_output`.
+- **Process**: `enumerate_functional_candidates_task_21` lists the candidates; `functional_forward_selection_task_21` adds one branch at a time; `fit_final_functional_model_task_21` fits the selected model and predicts.
+- **Outputs**: `candidate_library`, `selection`, `final_model`, `candidate_coverage`, `output_dir`.
+- **Transformation**: five transformed covariates per candidate branch become a selected set of branches and one default probability per borrower.
+- **Research role**: implements the procedure that "mirrors the forward selection of the standard logistic regression" and leads to Table 2.
+- **Equations**: the selected branches enter the functional logistic model, Equation (7); the candidates are five variables, two levels, four lookbacks, two bases and six values of $\lambda_{X}$:
+
+$$
+\mathrm{logit}(\pi(X))=\alpha+\sum_{j=1}^{d}\int_{\mathcal{T}}\beta_{j}(s)X_{j}(s)\thinspace\mathrm{d}s,\qquad 5\times 2\times 4\times 2\times 6=480.
+$$
+
+- **Implementation distinction**: $\lambda_{X}$ is chosen together with the branch, and $\lambda_{\beta}$ is re-estimated for every candidate model. The first branch that can be fitted is always kept, so the model is never empty.
+
+### Task 22 — `run_task_22`
+
+- **Inputs**: `study_config`, `output_dir`, `task_1_output`, `task_18_output` (the fitted functional model), `task_21_output`.
+- **Process**: rebuilds the covariance of the penalized coefficients; `compute_branch_test_statistic_task_22` forms one statistic per branch; `compute_branch_p_value_task_22` compares it with a chi-square distribution; `build_p_value_table_task_22` assembles the table.
+- **Outputs**: `p_values_functional`, `formatted_p_values`, `branch_results`, `covariance_variant_used`, inference notes and paths.
+- **Transformation**: five coefficients per branch and their covariance become a single $p$-value per functional variable.
+- **Research role**: implements the test of a whole coefficient function, needed because "an ordinary Wald test is anti-conservative" under the roughness penalty.
+- **Equations**: for branch $j$, with $W=\mathrm{diag}(\pi_{i}(1-\pi_{i}))$, $\tilde{\mathbf{S}}$ the penalty matrix with a zero row and column for the intercept, and $\mathrm{edf}_{j}$ the effective degrees of freedom:
+
+$$
+T_{j}=\hat{\mathbf{b}}_{j}^{\top}\mathbf{V}_{j}^{-1}\hat{\mathbf{b}}_{j},\qquad \mathbf{V}=\left(\tilde{\mathbf{X}}^{\top}W\tilde{\mathbf{X}}+\lambda_{\beta}\tilde{\mathbf{S}}\right)^{-1},\qquad p_{j}=\mathbb{P}\left(\chi_{\mathrm{edf}_{j}}^{2}\gt T_{j}\right).
+$$
+
+- **Implementation distinction**: the code uses this quadratic form with a chi-square reference, following the paper's description. It does not reproduce the rank-truncated statistic of Wood (2013). The $p$-value is conditional on $\lambda_{\beta}$ and does not show where a curve differs from zero.
+
+### Task 23 — `run_task_23`
+
+- **Inputs**: `study_config`, `output_dir`, `task_1_output`, `y_train`, and either the explicit design, penalty and knots or the outputs of Tasks 7, 17, 18 and 21.
+- **Process**: `generate_bootstrap_indices_task_23` draws the resamples; `fit_bootstrap_betas_task_23` refits the model on each; `compute_pointwise_bands_task_23` takes quantiles of the refitted curves.
+- **Outputs**: `beta_bands_path`, `beta_boots_path`, `bootstrap_indices_path`, `metadata`, counts of converged refits.
+- **Transformation**: one training design becomes 1,500 coefficient curves per branch, then a lower and an upper curve at two levels.
+- **Research role**: implements the bands of Figure 4, for which the smoothing parameter "is held fixed at the value selected by REML on the full training data".
+- **Equations**: with $\hat{\beta}^{(r)}$ the curve of refit $r=1,\dots,1500$ and $Q_{p}$ the $p$-quantile over the refits, at each point $s$:
+
+$$
+\mathrm{Band}_{1-a}(s)=\left[Q_{a/2}\left(\hat{\beta}^{(r)}(s)\right),\ Q_{1-a/2}\left(\hat{\beta}^{(r)}(s)\right)\right],\qquad a\in\lbrace 0.10,0.05\rbrace.
+$$
+
+- **Implementation distinction**: the bands are pointwise, so they do not cover a whole curve at the stated level. The spline fits of the trajectories are also held fixed, which the paper does not mention.
+
+### Task 24 — `run_task_24`
+
+- **Inputs**: `labels_df`, `split_assignment_df`, `scalar_features_df`, `study_config`, `output_dir`, the outputs of Tasks 1, 19, 20 and 21, `halt_on_verification`.
+- **Process**: `compute_test_metrics_task_24` computes five metrics for each model; `verify_metrics_against_targets_task_24` compares them with Table 3; `record_metric_dependence_task_24` records the best model for each metric.
+- **Outputs**: `metrics`, `w1`, `n_test`, `verification`, `metric_dependence`, `winners`, `log_loss_tie` and paths.
+- **Transformation**: three sets of test-set probabilities and the labels become a table of three models by five metrics.
+- **Research role**: reproduces Table 3 with metrics that "evaluate predicted probabilities without imposing a decision threshold".
+- **Equations**: the AUC (unnumbered in the paper) and Equations (B.1) to (B.4), with $h_{i}=y_{i}\log\hat p_{i}+(1-y_{i})\log(1-\hat p_{i})$:
+
+$$
+\begin{aligned}
+\mathrm{AUC}&=\frac{C+\frac{1}{2}T}{C+D+T},\qquad \mathrm{BS}=\frac{1}{N}\sum_{i=1}^{N}(\hat p_{i}-y_{i})^{2},\qquad \mathrm{LL}=-\frac{1}{N}\sum_{i=1}^{N}h_{i},\cr
+\mathrm{WLL}&=-\frac{1}{\sum_{i=1}^{N}w_{i}}\sum_{i=1}^{N}w_{i}\thinspace h_{i},\qquad \mathrm{FL}=-\frac{1}{N}\sum_{i=1}^{N}\alpha_{i}(1-p_{t,i})^{\gamma}\log(p_{t,i}).
+\end{aligned}
+$$
+
+- **Implementation distinction**: the default weight $w_{1}$ is the inverse of the default rate in the training set, never the test set. The end-to-end run records a missed target instead of stopping.
+
+### Task 25 — `run_task_25`
+
+- **Inputs**: `labels_df`, `split_assignment_df`, `predictions_by_model`, `study_config`, `output_dir`, `task_1_output`, `task_24_output`.
+- **Process**: `compute_delong_structural_components_task_25` scores each defaulter against each non-defaulter; `compute_paired_delong_comparison_task_25` tests two AUC differences; `apply_holm_bonferroni_task_25` adjusts the two $p$-values.
+- **Outputs**: `raw_results`, `results` (difference, $Z$, raw and adjusted $p$-value, decision), paths, class and tie counts.
+- **Transformation**: paired predictions on the same borrowers become two test statistics with adjusted $p$-values.
+- **Research role**: reproduces Table 4: "We apply paired DeLong tests (DeLong et al., 1988) to compare the AUC of correlated ROC curves estimated on the same hold-out sample."
+- **Equations**: for models $a$ and $b$, and ordered raw $p$-values $p_{(1)}\le p_{(2)}$:
+
+$$
+Z=\frac{\mathrm{AUC}_{a}-\mathrm{AUC}_{b}}{\sqrt{\mathrm{Var}_{a}+\mathrm{Var}_{b}-2\thinspace\mathrm{Cov}_{ab}}},\qquad p_{(1)}^{\mathrm{adj}}=\min(1,2p_{(1)}),\qquad p_{(2)}^{\mathrm{adj}}=\max\left(p_{(1)}^{\mathrm{adj}},p_{(2)}\right).
+$$
+
+- **Implementation distinction**: when the first hypothesis is not rejected, the code reports twice the second $p$-value (at most 1) instead of the standard Holm value; no decision changes. A non-significant difference from XGBoost is absence of evidence, not proof of equality.
+
+### Task 26 — `run_task_26`
+
+- **Inputs**: `study_config`, `output_dir`, `task_1_output`, `selected_branches`, `trajectories_by_m`, `cohort_size`, labels and identifiers of the three sets, `logistic_test_probabilities`, the test AUCs of Task 24, optional `upstream_outputs`, `halt_on_verification`.
+- **Process**: `extract_month_end_anchors_task_26` keeps one value per month; `refit_ablated_functional_model_task_26` repeats the spline fits, the selection and the estimation; `evaluate_ablation_task_26` tests the result against the logistic model.
+- **Outputs**: `ablated_AUC`, the DeLong difference, $Z$ and $p$-value, `intra_monthly_contrib`, `fraction_accounted`, the ablated model and paths.
+- **Transformation**: daily trajectories become month-end trajectories, and these become a second functional model.
+- **Research role**: implements the experiment that refits the model "using only the end-of-month observations of each functional variable", reported in Table 5.
+- **Equations**: the points kept, and the share of the AUC gain due to intra-monthly information (about 0.81 with the published values):
+
+$$
+\lbrace\tau_{k_{m}}^{(m)}=m:\ m=1,\dots,M\rbrace,\qquad \mathrm{share}=\frac{\mathrm{AUC}_{\mathrm{daily}}-\mathrm{AUC}_{\mathrm{month\ end}}}{\mathrm{AUC}_{\mathrm{daily}}-\mathrm{AUC}_{\mathrm{logistic}}}.
+$$
+
+- **Implementation distinction**: the paper reports the three AUC values but not the share. This is a single comparison, so its $p$-value is not adjusted.
+
+### Task 27 — `run_task_27`
+
+- **Inputs**: `study_config`, the out-of-time cohort, trajectories, scalar features, transformed covariates and labels, the frozen thresholds, branches, models and default weight, `output_dir`, optional `task_1_output`, `halt_on_verification`.
+- **Process**: `prepare_oot_cohort_task_27` applies the frozen limits; `predict_oot_models_task_27` applies the three frozen models; `evaluate_oot_models_task_27` computes the metrics and the DeLong tests.
+- **Outputs**: `preparation`, `predictions`, `evaluation`, `audit`.
+- **Transformation**: borrowers from 2021 to 2024 become default probabilities, metrics and test results without any new estimation.
+- **Research role**: reproduces Tables 6 and 7, where models are applied "with their selected variables, basis choices, and smoothing parameters held fixed at the development-set values".
+- **Equations**: the functional prediction for a new borrower $i$, with every parameter estimated on development data:
+
+$$
+\hat{p}_{i}=\frac{1}{1+\exp\left(-\hat{\alpha}_{\mathrm{dev}}-\sum_{j=1}^{d}\tilde{\mathbf{x}}_{i,j}^{\top}\hat{\mathbf{b}}_{j,\mathrm{dev}}\right)}.
+$$
+
+- **Implementation distinction**: only the spline fit of each new trajectory is computed afresh, because the number of banking days differs by borrower. The default weight is the development value.
+
+### Task 28 — `orchestrate_end_to_end`
+
+- **Inputs**: the seven raw tables `TX`, `ACC`, `CLM`, `BOR`, `HHD`, `DEF` and `CAL`, the configuration `STUDY_CONFIG`, optional `overrides`.
+- **Process**: `create_study_context_task_28` freezes the configuration; `run_step_task_28` runs each task once its dependencies are complete and logs it; the data tasks then run again for the out-of-time borrowers before Task 27.
+- **Outputs**: `task_results` (by task number), `context` (the completed study record), `orchestrator_schema`.
+- **Transformation**: raw bank tables become fitted models, test-set comparisons and out-of-time results in one call.
+- **Research role**: the top-level, end-to-end orchestrator of the study. It links the whole design, from the "three continuous-time processes, account type, balance, and outstanding credit" to the comparison of the three models.
+- **Equations**: the order in which Tasks 1 to 27 run:
+
+$$
+1,2,3,4\to 8\to 6\to 5\to 7\to 9,\dots,17\to 19,20,21\to 18\to 22,\dots,26\to 27.
+$$
+
+- **Implementation distinction**: files are written beneath the current working directory. Only four settings can be overridden. Tasks 29 and 30 are not part of this call; run `run_task_29` and `run_task_30` separately.
+
+### Task 29 — `run_task_29`
+
+- **Inputs**: `study_config`, `output_dir`, `cohort_dev`, `baseline_selections`, `baseline_metrics`, `intra_monthly_delta`, and either the data for new refits or precomputed `fold_records` and `alternative_results`; `n_jobs`.
+- **Process**: `assign_cv_folds_task_29` draws five folds; the two benchmark models are selected again on each fold; the functional pipeline runs again with three other trajectory bases; two final steps summarise and verify the results.
+- **Outputs**: `cv_stability`, `alternative_basis_verification`, `basis_family_spread`, `basis_to_intramonthly_ratio`, `stage_status` and paths.
+- **Transformation**: one development cohort becomes five sets of selected models and a table of AUC values by basis type.
+- **Research role**: checks two claims: that a "5-fold cross-validation" leads to "no change in the resulting models", and Table E.8, where other representations "do not change the model performance".
+- **Equations**: the spread of the AUC over the bases (splines, Fourier, local polynomial, mixed), compared with the gain from intra-monthly information:
+
+$$
+\max_{b}\mathrm{AUC}_{b}-\min_{b}\mathrm{AUC}_{b}\lt\mathrm{AUC}_{\mathrm{daily}}-\mathrm{AUC}_{\mathrm{month\ end}}.
+$$
+
+- **Implementation distinction**: the paper does not define the Fourier or local polynomial bases, so five trigonometric functions and a linear Epanechnikov smoother are used. With precomputed records, `stage_status` states that no refit was run.
+
+### Task 30 — `run_task_30`
+
+- **Inputs**: `study_config`, `workspace_root`, `output_dir`, `table_inputs`, `figure_inputs`, `registry_inputs`, optional outputs of Tasks 1 and 2.
+- **Process**: `build_tables_task_30` writes Tables 1 to 7 and E.8; `plot_figures_task_30` draws Figures 1 to 4, C.5, D.6 and D.7; `assemble_registry_task_30` stores the frozen parameters and the verification report.
+- **Outputs**: `tables`, `figures`, `registry`, `output_dir`.
+- **Transformation**: results of earlier tasks become CSV and LaTeX tables, PDF and PNG figures, and a list of targets met or missed.
+- **Research role**: assembles the paper's evidence, including the finding that "The ranking observed in-sample is preserved out-of-time."
+- **Equations**: the test applied to each published AUC:
+
+$$
+\left\lvert\mathrm{AUC}_{\mathrm{computed}}-\mathrm{AUC}_{\mathrm{published}}\right\rvert\le 0.001.
+$$
+
+- **Implementation distinction**: the report is written before any compliance stop, so a failed run still explains itself. With the example borrowers the published targets are not expected to be met.

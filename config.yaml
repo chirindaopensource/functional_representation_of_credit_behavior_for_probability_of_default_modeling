@@ -1,0 +1,1315 @@
+# ==============================================================================#
+#
+# A Functional Representation of Credit Behavior for Probability of Default Modeling: Study Configuration
+#
+# This file holds every study parameter that the top-level orchestrator
+# orchestrate_end_to_end consumes, for the implementation of "A Functional
+# Representation of Credit Behavior for Probability of Default Modeling" by
+# Jonas Brunholm, Bjarne Højgaard, Thomas D. Nielsen and Orimar Sauri (2026).
+# It is a leaf-for-leaf conversion of the STUDY_CONFIG dictionary in the
+# project notebook.
+#
+# Configuration Blocks:
+# • Provenance, raw input schemas and the definition of default
+# • Cohort windows, data splits and random seeds
+# • Account types, aggregation and the five credit behavior variables
+# • Banking-day sampling, winsorization, lookbacks and relative time
+# • Spline bases, functional logistic model and REML smoothing
+# • Whole-function tests, bootstrap bands and variable selection
+# • XGBoost benchmark, evaluation metrics and paired DeLong tests
+# • Alternative bases, month-end ablation and out-of-time application
+# • Resolution registry for every choice the paper leaves unstated
+# • Plot settings, verification targets and equation-to-parameter map
+#
+# Conventions:
+# • Floats in exponent form are written as 1.0e-12, because YAML 1.1 reads
+#     1e-12 as a string
+# • Python tuples are written as lists; null stands for Python None
+# • The codes under criteria_codes and account_type_codes are integer keys
+# • Trailing comments cite the paper's section, equation or table, or say
+#     that the paper does not state the value
+#
+# Paper Reference:
+# Brunholm, J., Højgaard, B., Nielsen, T. D., & Sauri, O. (2026). A
+# Functional Representation of Credit Behavior for Probability of Default
+# Modeling. arXiv preprint arXiv:2610.07888.
+# https://arxiv.org/abs/2610.07888
+#
+# Author: CS Chirinda
+# License: MIT
+# Version: 1.0.0
+#
+# ==============================================================================#
+
+# --------------------------------------------------------------------------
+# 1. Provenance and bibliographic metadata
+# --------------------------------------------------------------------------
+provenance:
+  title: A Functional Representation of Credit Behavior for Probability of Default Modeling
+  preprint_id: arXiv:2610.07888v1
+  preprint_class: q-fin.RM
+  preprint_date: '2026-10-06'
+  authors:
+  - Jonas Brunholm
+  - Bjarne Højgaard
+  - Thomas Dyhre Nielsen
+  - Orimar Sauri
+  corresponding_author: Jonas Brunholm
+  corresponding_email: jbjens@math.aau.dk
+  affiliations:
+    a: Nykredit, Skelagervej 15, 9000, Aalborg, Denmark
+    b: Department of Mathematical Sciences, Aalborg University, Thomas Manns Vej 23, 9220, Aalborg Ø, Denmark
+    c: Advisense, Dronningens Tværgade 7, 1302, Copenhagen, Denmark
+    d: Department of Computer Science, Aalborg University, Selma Lagerlöfs Vej 300, 9220, Aalborg Ø, Denmark
+  data_availability: proprietary — cannot be shared due to confidentiality and data protection restrictions
+  code_availability: Code implementing the proposed methodology can be made available from the corresponding author upon reasonable request
+  conflict_of_interest: Jonas Brunholm is employed by Nykredit, which provided the data; no other competing interests
+  funding: Innovation Fund Denmark, grant number 4365-00039B
+  acknowledged_persons:
+  - Jakob Lavrød
+  github_repositories_mentioned: []
+  github_repositories_count: 0
+
+# --------------------------------------------------------------------------
+# 2. Raw input schemas (column names and types of the seven tables)
+# --------------------------------------------------------------------------
+raw_input_schemas:
+  TX:
+    columns:
+      txn_id: string  # Section 2.4
+      account_id: string  # Section 2.4
+      counterparty_account_id: string  # Section 2.4
+      borrower_id: string  # Section 2.4
+      household_id: string  # Section 2.4
+      txn_timestamp: datetime64[ns]  # Section 2.5
+      amount: float64  # Section 2.5
+      currency: string  # Section 4
+      txn_type_code: string  # Section 2.5
+      is_internal_transfer: bool  # Section 2.4
+      channel: string  # Section 2.5
+      txn_state: string  # not stated in the paper, set here
+      reversal_of: string  # not stated in the paper, set here
+      fx_rate_to_dkk: float64  # not stated in the paper, set here
+    expected_volume: ≈1.61e9 rows at 307,127 borrowers × 5,255 tx/yr  # Section 2.4
+    reconstruction_rule: B_{k,l}(t) = ACC.opening_balance + cumsum(TX.amount | TX.account_id=k, TX.txn_timestamp in (open_date, t], TX.txn_state in {confirmed, reversed})
+  ACC:
+    columns:
+      account_id: string  # Section 2.3
+      borrower_id: string  # Section 2.3
+      household_id: string  # Section 2.3
+      account_type_code: int64  # Appendix A
+      has_credit_line: bool  # Appendix A
+      valid_from: datetime64[ns]  # Section 2.5
+      valid_to: datetime64[ns]  # Section 2.5
+      change_source: string  # Section 2.5
+      open_date: datetime64[ns]  # Eq. (4)
+      close_date: datetime64[ns]  # Eq. (4)
+      opening_balance: float64  # not stated in the paper, set here
+      currency: string  # not stated in the paper, set here
+      close_balance: float64  # not stated in the paper, set here
+    consistency_assertions:
+    - has_credit_line == (account_type_code == 2)
+    - valid_from >= open_date
+    - (valid_to is NULL) OR (valid_to <= close_date)
+    - BOR.household_id == ACC.household_id at open_date
+  CLM:
+    columns:
+      limit_event_id: string  # Section 2.5
+      account_id: string  # Section 2.5
+      effective_date: datetime64[ns]  # Section 2.5
+      credit_limit_new: float64  # Section 2.5; Appendix A
+      credit_limit_prev: float64  # Section 2.5
+      event_reason_code: string  # Section 2.5
+      delta_amount: float64  # Section 2.5
+      account_type_at_event: int64  # not stated in the paper, set here
+    type_specific_semantics:
+      A=2_credit: credit_limit_new = credit limit, >= 0
+      A=3_loan: credit_limit_new = outstanding due amount, >= 0; decreased by installments
+      other: not applicable — accounts without C
+  BOR:
+    columns:
+      borrower_id: string  # Section 2.4
+      household_id: string  # Section 2.4
+      loan_origination_ts: datetime64[ns]  # Section 2.4
+      first_product_code: string  # Section 2.4
+      customer_segment: string  # Section 2.4
+      attrition_ts: datetime64[ns]  # not stated in the paper, set here
+  HHD:
+    columns:
+      household_id: string  # Section 2.3
+      borrower_id: string  # Section 2.3
+      effective_from: datetime64[ns]
+      effective_to: datetime64[ns]
+      role_in_household: string  # not stated in the paper, set here
+    resolved_aggregation_rule: Household aggregate at time t = sum over accounts of all borrowers whose HHD membership interval contains t, consistent with Eq. (4)'s time-varying n_l(t)
+  DEF:
+    columns:
+      default_event_id: string  # Section 2.1
+      borrower_id: string  # Section 2.1
+      account_id: string  # Section 2.1
+      event_timestamp: datetime64[ns]  # Section 2.4
+      criterion_code: int64  # Section 2.1
+      dpd_count: float64  # Section 2.1
+      npv_loss_pct: float64  # Section 2.1
+      exposure_amount: float64  # Section 2.1
+      cure_flag: bool  # not stated in the paper, set here
+      criterion_application_source: string  # not stated in the paper, set here
+      default_event_semantics: string  # not stated in the paper, set here
+      first_default_event_ts: datetime64[ns]  # not stated in the paper, set here
+  CAL:
+    columns:
+      calendar_date: datetime64[ns]  # Section 2.5
+      is_banking_day: bool  # Section 2.5
+      holiday_name: string  # Section 2.5
+      succeeding_bd: datetime64[ns]  # Section 2.5
+      month_bd_index: Int64  # Eq. (18)
+      month_bd_count: Int64  # Section 3.2
+      calendar_schema_version: string  # not stated in the paper, set here
+    coverage_assertion: calendar_date.min() <= 2016-08-31 and calendar_date.max() >= 2025-12-31
+
+# --------------------------------------------------------------------------
+# 3. Target definition and label construction
+# --------------------------------------------------------------------------
+target_definition:
+  forward_horizon_months: 12  # Section 2.4
+  criterion_1_dpd_threshold_days: 90  # Section 2.1
+  criterion_3_npv_loss_threshold_pct: 1.0  # Section 2.1
+  criteria_codes:
+    1: 90 days past due on any material credit obligation
+    2: significant financial difficulty (unlikeliness-to-pay)
+    3: distressed restructuring with NPV loss >= 1%
+    4: bankruptcy, insolvency, or similar legal proceedings
+    5: credit write-off by the institution
+    6: sale at material loss due to credit deterioration
+    7: other clear signs the obligor will not repay in full
+  label_interval_convention: (T_l, T_l + 12 months]  # Section 2.4
+  label_values:
+    non_default: 0
+    default: 1
+  multiple_criterion_handling: earliest firing sets label to 1  # Section 2.4
+  default_definition_is_illustrative: true  # Section 2.1
+  regulatory_source: EBA/GL/2016/07  # Section 2.1
+  default_event_semantics: crossing_only
+  exclude_already_in_default_at_T: true
+  apply_cure_logic: false
+  materiality_thresholds_criterion_1_3_6: null
+  unlikeliness_to_pay_operationalization: null
+  criterion_application_source: institution_applied_DEF
+
+# --------------------------------------------------------------------------
+# 4. Cohorts and observation windows
+# --------------------------------------------------------------------------
+cohort_windows:
+  development_window_start: '2017-08-31'  # Section 2.4
+  development_window_end: '2019-12-31'  # Section 2.4
+  oot_window_start: '2021-01-31'  # Section 2.4
+  oot_window_end: '2024-12-31'  # Section 2.4
+  min_history_months: 12  # Section 2.4
+  sampling_date_convention: random_end_of_month  # Section 2.4
+  sampling_date_is_end_of_month: true  # Section 2.4
+  sampling_date_randomised: true  # Section 2.4
+  sampling_date_support: uniform over all eligible month-ends in the window
+  oot_sampling_date_convention: same_as_development
+  dev_cohort_size_expected: 129789  # Section 2.4
+  oot_cohort_size_expected: 177338  # Section 2.4
+  total_cohort_size_expected: 307127  # Section 2.4
+  expected_avg_accounts_per_borrower: 6  # Section 2.4
+  expected_avg_transactions_per_borrower_year: 5255  # Section 2.4
+  expected_avg_transactions_per_day: 14  # Section 2.4
+  short_history_borrowers_excluded: true  # Section 2.4
+  short_history_companion_model_required: true  # Section 2.4
+  development_to_oot_gap_months: 13  # Section 2.4
+  pandemic_gap_discussed: false
+  oot_label_horizon_needs_data_through: '2025-12-31'
+  m_M_is_month_containing_T: true
+  cohort_retention_rule: borrower retained if (T_l - t_0,l >= 12 months) AND (attrition_ts is NULL or T_l <= attrition_ts) AND (first_default_event_ts is NULL or first_default_event_ts > T_l)
+
+# --------------------------------------------------------------------------
+# 5. Data splits
+# --------------------------------------------------------------------------
+data_splits:
+  train_n: 73152  # Section 4
+  validation_n: 31352  # Section 4
+  test_n: 25285  # Section 4
+  dev_n_from_split_sum: 129789  # Section 4
+  split_random: true  # Section 4
+  split_stratification_by_default: false
+  partition_roles:
+    train: fit all estimation steps
+    validation: variable selection, lambda_X selection, XGBoost tuning
+    test: final metric reporting and DeLong only
+    out_of_time: frozen-parameter application
+  nested_cv_used: false  # Section 4.1.2
+  nested_cv_disclosed_absent: true  # Section 4.1.2
+  split_seed: 42  # not stated in the paper, set here
+  sampling_seed: 42  # not stated in the paper, set here
+
+# --------------------------------------------------------------------------
+# 6. Account taxonomy (Appendix A)
+# --------------------------------------------------------------------------
+account_taxonomy:
+  account_type_codes:
+    1: deposit — no credit line; freely withdrawable
+    2: credit — line attached; max negative balance = -C
+    3: loan — balance moves only by installments; C = outstanding due
+    4: investment — no credit line; balance = asset market value
+  excluded_account_types:
+  - pension
+  - temporary
+  utilization_indicator_account_type: 2  # Eq. (2)
+  type_change_source_restriction: advisor_manual_only  # Section 2.5
+  account_count_symbol: n_l(t)  # Eq. (4)
+  account_count_is_time_varying: true  # Eq. (4)
+
+# --------------------------------------------------------------------------
+# 7. Aggregation to borrower and household
+# --------------------------------------------------------------------------
+aggregation_parameters:
+  aggregation_levels:  # Sections 2.3, 4
+  - borrower
+  - household
+  borrower_aggregation_formula: L_l(t) = sum_{k=1}^{n_l(t)} L_{k,l}(t)  # Eq. (4)
+  household_aggregation_formula: L_h(t) = sum over accounts of all borrowers whose HHD membership interval contains t (time-indexed, consistent with Eq. (4)'s time-varying n_l(t))
+  aggregation_rationale: suppress intra-household transfer artifacts (capital moves freely between accounts)  # Section 2.3
+  gearing_defined_at_account_level: false  # Section 2.3
+  relative_overdraft_defined_at_account_level: false  # Section 2.3
+  available_funds_defined_at_account_level: true  # Eq. (1)
+  utilization_defined_at_account_level: true  # Eq. (2)
+  overdraft_defined_at_account_level: true  # Eq. (3)
+
+# --------------------------------------------------------------------------
+# 8. Credit behavior variables, Equations (1) to (6)
+# --------------------------------------------------------------------------
+variable_construction:
+  available_funds_formula: L_{k,l}(t) = B_{k,l}(t) + C_{k,l}(t)  # Eq. (1)
+  utilization_rate_formula: U_{k,l}(t) = 1_{A_{k,l}(t)=2} * max(-B_{k,l}(t)/C_{k,l}(t), 0)  # Eq. (2)
+  overdraft_formula: O_{k,l}(t) = min(L_{k,l}(t), 0)  # Eq. (3)
+  gearing_formula: G_l(t) = C_l(t) / max(L_l(t), 1000 DKK)  # Section 4; Eq. (5)
+  relative_overdraft_formula: R_l(t) = O_l(t) / C_l(t)  # Eq. (6)
+  available_funds_gearing_floor_dkk: 1000.0  # Section 4
+  overdraft_sign_constraint: O <= 0  # Section 2.3
+  relative_overdraft_sign_constraint: R <= 0  # Section 2.3
+  modelled_variables:  # Section 4
+  - G
+  - R
+  - L
+  - O
+  - U
+  modelled_variable_names:
+    G: gearing
+    R: relative_overdraft
+    L: available_funds
+    O: overdraft
+    U: utilization_rate
+  variable_sufficiency_claim: L, U, O, G, R are exact functions of (A, B, C)  # Section 1
+  utilization_zero_denominator_rule: If C_{k,l}(t) == 0 and A_{k,l}(t) == 2, then U_{k,l}(t) := 0 (credit line has been fully closed; no utilization is defined). Log a diagnostic count of such states.
+  relative_overdraft_zero_denominator_rule: If C_l(t) == 0, then R_l(t) := 0 (aggregate has no credit line; relative overdraft is undefined). Log a diagnostic.
+
+# --------------------------------------------------------------------------
+# 9. Temporal sampling (end of each banking day)
+# --------------------------------------------------------------------------
+temporal_sampling:
+  sampling_granularity: end_of_banking_day  # Section 2.5
+  sampling_is_terminal_value_of_day: true  # Section 2.5
+  intraday_batching_window_start: 02:00  # Section 2.5
+  intraday_batching_window_end: 04:00  # Section 2.5
+  weekend_batching_rule: forward_to_succeeding_banking_day  # Section 2.5
+  holiday_batching_rule: forward_to_succeeding_banking_day  # Section 2.5
+  banking_days_per_month_min: 19  # Section 3.2
+  banking_days_per_month_max: 23  # Section 3.2
+  compression_factor_expected: 21.0
+  holiday_calendar_source: DELIVERED VIA CAL table — Danish banking-holiday set populated in CAL.is_banking_day; the coverage window (2016-08-31 to 2025-12-31) and the CAL.calendar_schema_version are both load-time asserted.
+  sampling_justification:
+    mechanical: batch artifact produces technical overdrafts
+    regulatory: 90-DPD tested at end of day
+    economic: first-banking-day spending, not intraday timing, is what matters
+    dimensional: 5,255→~250 obs/yr
+
+# --------------------------------------------------------------------------
+# 10. Preprocessing: gearing floor, winsorization and numerical safety
+# --------------------------------------------------------------------------
+data_structure_preprocessing:
+  winsorization_percentiles: [2.0, 98.0]  # Section 4
+  winsorization_tail_fraction_each_side: 0.02  # Section 4
+  winsorization_computed_at: sampling_time_T_l  # Section 4
+  winsorization_not_point_wise: true  # Section 4
+  winsorization_point_wise_prohibited: true  # Section 4
+  winsorization_fitted_on: training_only  # Section 4
+  winsorization_applied_to:  # Section 4
+  - validation
+  - test
+  - oot
+  winsorization_thresholds_frozen: true  # Section 4
+  winsorization_precedes_spline_fit: true  # Section 4
+  winsorization_applies_to_all_values: true
+  available_funds_gearing_floor_dkk: 1000.0  # Section 4
+  log_loss_epsilon: 1.0e-12
+  missing_value_handling: 'No imputation is applied to the reconstructed primitives: B(t) is deterministic from opening_balance + cumsum of confirmed amounts; C(t) is deterministic from the CLM schedule. If the ledger has gaps (asserted via close_balance reconciliation), the trajectory is dropped rather than fabricated.'
+  feature_scaling_used: false  # Section 4
+  log_transformation_used: false  # Section 4
+  pca_used: false  # Section 4
+  imputation_used: false  # Section 4
+  winsorization_ordering_resolved: Applied after relative-time mapping (Step H) and before Stage-1 spline fit (Step M), per §4's wording 'before estimating the functional coefficients in (12)'.
+  winsorization_ordering_ambiguity_flagged: true
+
+# --------------------------------------------------------------------------
+# 11. Lookback horizons and scalar averages, Equation (19)
+# --------------------------------------------------------------------------
+lookback_horizons:
+  functional_lookback_horizons_months: [3, 6, 9, 12]  # Section 4
+  functional_lookback_horizons_count: 4  # Section 4
+  scalar_lookback_horizons_months: [0, 3, 6, 9, 12]  # Section 4
+  scalar_lookback_horizons_count: 5  # Section 4
+  scalar_snapshot_M0_definition: X_l(T_l)  # Section 4
+  scalar_M0_is_special_case: true  # Section 4
+  scalar_feature_count_expected: 50  # Section 4
+  scalar_feature_count_derivation: 5 vars * 2 levels * 5 horizons = 50
+  horizons_divisible_by_3_rationale: mitigate quarterly seasonality  # Section 4
+  scalar_averaging_formula: (1/M) * sum_{m=1}^{M} X_l(tau_{k_m}^{(m)})  # Eq. (19)
+  scalar_averaging_end_of_month_index: tau_{k_m}^{(m)} = m  # Eq. (19)
+  functional_branch_domain: (0, M_j] for branch j — M_j ∈ {3, 6, 9, 12} per branch; the coefficient basis {varphi_l} and the trajectory basis {phi_k} share the same domain.
+
+# --------------------------------------------------------------------------
+# 12. Relative time, Equation (18) and Algorithm 1
+# --------------------------------------------------------------------------
+relative_time_algorithm_1:
+  relative_time_formula: tau_j^(m) := j/k_m + (m - 1)  # Eq. (18)
+  relative_time_range: (0, M]
+  required_inputs:
+  - sampling_date_T
+  - lookback_horizon_M
+  m_index_definition: m = 1 is earliest month; m = M is most recent  # Section 3.2
+  m_index_range: 1..M  # Section 3.2
+  month_selection_rule: (M - m + 1)-th month preceding T
+  j_index_definition: j in 1..k_m (ordinal position within month)  # Section 3.2
+  k_m_definition: banking days count in month m, range 19..23  # Section 3.2
+  last_banking_day_maps_to: tau = m  # Section 3.2; Eq. (18)
+  first_banking_day_coordinate: 1/k_m + (m-1) — NOT identical across borrowers  # Section 3.2
+  pathology_fixed: last_banking_day_at_fixed_index  # Section 3.2
+  pathology_not_fixed_by_this_step: unequal_month_lengths  # Section 3.2
+  m_M_is_month_containing_T: true
+  non_banking_T_handling: If T is not a banking day (rare, since months end on banking days), the last banking day of T's month is used as the effective sampling anchor; log the occurrence.
+
+# --------------------------------------------------------------------------
+# 13. Trajectory bases, Equations (8) to (12)
+# --------------------------------------------------------------------------
+functional_basis:
+  basis_families:  # Section 4
+  - cubic_B_spline
+  - mean_spline
+  spline_order_q: 4
+  spline_degree_p: 3
+  spline_continuity_order: q - 2 = 2
+  knot_placement: at_each_observation_tau_j  # Section 4
+  boundary_knot_multiplicity: 4
+  zero_denominator_convention: 0.0  # Section 3.1.1; Eq. (11)
+  b_spline_base_case: phi_{k,1}(s) = 1 if xi_k <= s < xi_{k+1}, else 0  # Eq. (10)
+  b_spline_recursion: phi_{k,q}(s) = ((s-xi_k)/(xi_{k+q-1}-xi_k))*phi_{k,q-1}(s) + ((xi_{k+q}-s)/(xi_{k+q}-xi_{k+1}))*phi_{k+1,q-1}(s)  # Eq. (11)
+  b_spline_properties:  # Section 3.1.1
+  - nonnegative
+  - 'partition_of_unity: sum_k phi_k(s) = 1'
+  - 'local_support: q adjacent knot intervals'
+  lambda_X_grid: [0.0, 0.0001, 0.001, 0.01, 0.1, 1.0]  # Section 4
+  lambda_X_grid_size: 6  # Section 4
+  trajectory_penalty_type: integrated_squared_second_derivative  # Eq. (12)
+  trajectory_fit_criterion: penalized_least_squares  # Eq. (12)
+  trajectory_fit_formula: c_hat_i = argmin { sum_r (X_i(t_{i,r}) - sum_k c_ik phi_k(t_{i,r}))^2 + lambda_X * integral_T (sum_k c_ik phi_k''(s))^2 ds }  # Eq. (12)
+  trajectory_basis_dim_K_rule: K_i = m_i + q - 2 = m_i + 2 per borrower (cubic q=4, simple interior knots at each t_{i,r}, boundary knots repeated q=4 times). Record K_i for every borrower.
+  trajectory_basis_dim_K_actual: recorded per borrower after applying the rule
+  mean_spline_definition: Piecewise-constant indicator basis with one basis function per month on the branch domain (0, M_j]; function m has support ((m-1), m]. Coefficients c_{i,m} equal the within-month mean of X_i. Dimension = M_j (e.g. 12 for the relative-overdraft branch).
+  mean_spline_dim_rule: K_i = M_j (one indicator per month of the horizon)
+  mean_spline_dim_actual: recorded per borrower after applying the rule
+  lambda_X_selection_criterion: validation AUC, evaluated jointly with the candidate tuple (variable, level, M, basis) at the branch level (one lambda_X per branch, not per borrower)
+
+# --------------------------------------------------------------------------
+# 14. Functional logistic model, Equations (7) and (13) to (17)
+# --------------------------------------------------------------------------
+functional_logistic_model:
+  linear_predictor_form: eta(X) = alpha + sum_{j=1}^{d} integral_T beta_j(s) X_j(s) ds  # Eq. (7)
+  logit_link: logit(x) = log(x / (1 - x))  # Eq. (7)
+  inverse_logit: pi_i = 1 / (1 + exp(-alpha - x_tilde_i^T b))  # Eq. (15)
+  coefficient_basis_dim_L: 5  # Section 4.1.3
+  coefficient_basis_dim_L_rationale: computational_time  # Section 4.1.3
+  coefficient_basis_form_varphi: Cubic B-spline basis on the branch domain (0, M_j] with one simple interior knot at M_j/2 and boundary knots repeated 4 times. Dimension = q + n_interior = 4 + 1 = 5 = L.
+  coefficient_basis_boundary_knot_multiplicity: 4
+  coefficient_basis_interior_knot_count: 1
+  coefficient_basis_interior_knot_location: M_j/2 (midpoint of the branch domain)
+  J_matrix_definition: J_i_{lk} = integral_T varphi_l(s) phi_k(s) ds
+  J_matrix_shape: L × K_i (borrower-specific; each borrower has own K_i)
+  J_matrix_per_borrower: true
+  x_tilde_definition: x_tilde_i = J_i * c_hat_i in R^L, per borrower
+  log_likelihood_formula: ell(alpha, b) = sum_i [ Y_i log(pi_i) + (1 - Y_i) log(1 - pi_i) ]  # Eq. (15)
+  pi_i_formula: pi_i = 1 / (1 + exp(-alpha - x_tilde_i^T b))  # Eq. (15)
+  S_matrix_definition: S_{kl} = integral_T varphi_k''(s) varphi_l''(s) ds  # Eq. (16)
+  S_matrix_shape: L × L (common across borrowers — depends on φ_l only)
+  roughness_measure: integrated_squared_second_derivative_of_beta_L  # Eq. (16)
+  penalized_log_likelihood_formula: ell_p(alpha, b) = ell(alpha, b) - (1/2) lambda_beta * b^T S b  # Eq. (17)
+  lambda_beta_selection_method: REML  # Section 3.1.2
+  REML_references:
+  - Wood (2011)
+  - Wood (2017)
+  REML_selection_rationale: stable estimates for generalized models with multiple smooth terms
+  solver: penalized_IRLS  # Section 3.1.2
+  solver_convergence_tolerance: 1.0e-10
+  solver_max_iterations: 100
+  numerical_integration_scheme: Gauss-Legendre quadrature with n=5 nodes per knot interval (exact for polynomials up to degree 9, sufficient for cubic B-spline products)
+  numerical_integration_grid_size: 5
+  iid_across_borrowers: true  # Section 3.1
+  predictor_space: L^2(T, ds)  # Section 3.1
+  T_value_set: compact interval of [0, infinity)  # Section 3.1
+  Lebesgue_measure: ds  # Section 3.1
+  d_after_selection: 3  # Table 2
+  coefficient_function_formula: beta_L_hat(s) = sum_{k=1}^{L} b_k_hat varphi_k(s)  # Section 3.1.2
+  edf_formula: edf = trace[ (X_tilde^T W X_tilde + lambda_beta * S_tilde)^{-1} X_tilde^T W X_tilde ]
+
+# --------------------------------------------------------------------------
+# 15. Whole-function significance test (Section 3.1.3)
+# --------------------------------------------------------------------------
+significance_testing:
+  null_hypothesis: 'H0: beta === 0'  # Section 3.1.3
+  alternative_hypothesis: 'H1: beta !== 0'  # Section 3.1.3
+  joint_coefficient_form: b === 0 (joint test)
+  test_method: shrinkage_adjusted_quadratic_form_test
+  test_reference: Wood (2013)
+  df_basis: effective_degrees_of_freedom  # Section 3.1.3
+  wald_test_anti_conservative: true  # Section 3.1.3
+  ordinary_wald_test_prohibited: true  # Section 3.1.3
+  conditional_on_lambda_beta: true  # Section 3.1.3
+  n_p_values_per_functional_variable: 1  # Section 3.1.3
+  p_value_scope: whole_function_only  # Section 3.1.3
+  p_value_localization_capability: none  # Section 3.1.3
+  software_authorities:
+  - Goldsmith et al. (2011)
+  - Wood (2017)
+  reported_p_value_threshold: <0.001  # Table 2
+
+# --------------------------------------------------------------------------
+# 16. Bootstrap confidence bands (Section 4.1.3)
+# --------------------------------------------------------------------------
+bootstrap:
+  bootstrap_n_refits: 1500  # Section 4.1.3
+  bootstrap_with_replacement: true  # Section 4.1.3
+  bootstrap_resample_size: full_training_size  # Section 4.1.3
+  bootstrap_resample_size_n: 73152  # Section 4
+  lambda_beta_held_fixed: true  # Section 4.1.3
+  confidence_band_levels_pct: [90, 95]  # Section 4.1.3
+  bands_are_pointwise: true  # Section 4.1.3
+  bands_are_simultaneous: false  # Section 4.1.3
+  conditional_on_lambda_beta: true  # Section 4.1.3
+  total_variability_reported: false  # Section 4.1.3
+  bootstrap_references:
+  - Davison and Hinkley (1997)
+  - Goldsmith et al. (2011)
+  bootstrap_seed: 42  # not stated in the paper, set here
+
+# --------------------------------------------------------------------------
+# 17. Variable selection (Section 4.1)
+# --------------------------------------------------------------------------
+variable_selection:
+  selection_criterion: validation_AUC  # Section 4.1
+  selection_metric_reference: Lessmann et al. (2015)  # Section 4.1
+  standard_logistic_selection_type: greedy_forward_selection  # Section 4.1.1
+  standard_logistic_candidate_count: 50  # Section 4.1.1
+  stopping_rule_pp_auc_gain_threshold: 0.05  # Sections 4.1.1, 4.1.3
+  stopping_rule_units: percentage_points_of_AUC
+  functional_selection_type: greedy_forward_selection  # Section 4.1.3
+  functional_forward_selection_mirrors_standard: true  # Section 4.1.3
+  functional_constraint_L_always_5: true  # Section 4.1.3
+  CV_robustness_check_folds: 5  # Section 4.1.2
+  CV_check_applied_to:  # Section 4.1.2
+  - standard_logistic
+  - xgboost
+  CV_result: no change in resulting models  # Section 4.1.2
+  selected_scalar_count: 3  # Table 1
+  selected_functional_count: 3  # Table 2
+  forward_selection_tie_breaking: first in canonical candidate order
+
+# --------------------------------------------------------------------------
+# 18. XGBoost benchmark (Section 4.1.2)
+# --------------------------------------------------------------------------
+xgboost:
+  XGBoost_features: all_50_scalar_simultaneous  # Section 4.1.2
+  XGBoost_feature_count: 50
+  XGBoost_hyperparameters:  # Section 4.1.2
+  - max_depth
+  - learning_rate
+  - subsample_ratio
+  - num_boost_rounds
+  XGBoost_tuning_criterion: validation_AUC  # Section 4.1.2
+  XGBoost_tuning_dataset: validation  # Section 4.1.2
+  XGBoost_implicit_variable_selection: true  # Section 4.1.2
+  XGBoost_implicit_variable_selection_mechanism: tree_construction
+  XGBoost_objective: binary:logistic
+  grid_search_with_cv_standard: true  # Section 4.1.2
+  grid_search_with_cv_actually_used: false  # Section 4.1.2
+  XGBoost_benchmark_reference: Gunnarsson et al. (2021)  # Section 1
+  XGBoost_max_depth_value: 6
+  XGBoost_learning_rate_value: 0.05
+  XGBoost_subsample_ratio_value: 0.8
+  XGBoost_num_boost_rounds_value: 500
+
+# --------------------------------------------------------------------------
+# 19. Evaluation metrics (Appendix B)
+# --------------------------------------------------------------------------
+evaluation_metrics:
+  primary_metric: AUC  # Section 4.2
+  secondary_metrics:  # Section 4.2
+  - Brier
+  - LogLoss
+  - WeightedLogLoss
+  - FocalLoss
+  AUC_concordance_formula: AUC = (C + T/2) / (C + D + T)  # Appendix B.1
+  C_definition: C = sum_{i<j} 1{(y_i - y_j)(p_hat_i - p_hat_j) > 0}  # Appendix B.1
+  D_definition: D = sum_{i<j} 1{(y_i - y_j)(p_hat_i - p_hat_j) < 0}  # Appendix B.1
+  T_definition: T = sum_{i<j} 1{y_i != y_j, p_hat_i = p_hat_j}  # Appendix B.1
+  C_plus_D_plus_T_equals: defaults * non_defaults  # Appendix B.1
+  gini_relation: Gini = 2 * AUC - 1  # Appendix B.1
+  gini_and_auc_equivalent_ranking: true  # Appendix B.1
+  AUC_bounds: [0.0, 1.0]
+  AUC_no_ranking_power: 0.5
+  AUC_perfect_ranking: 1.0
+  decision_threshold_imposed: false  # Appendix B
+  threshold_based_metrics_used: false  # Appendix B
+  Brier_formula: BS = (1/N) sum_i (p_hat_i - y_i)^2  # Eq. (B.1)
+  Brier_proper_scoring_rule: true
+  Brier_sensitive_to_calibration_and_discrimination: true
+  LogLoss_formula: LL = -(1/N) sum_i [ y_i log(p_hat_i) + (1 - y_i) log(1 - p_hat_i) ]  # Eq. (B.2)
+  WeightedLogLoss_formula: WLL = -(1/sum_i w_i) sum_i w_i [ y_i log(p_hat_i) + (1 - y_i) log(1 - p_hat_i) ]  # Eq. (B.3)
+  WeightedLogLoss_w_i_rule: w_i = w_1 if y_i = 1 else 1
+  weighted_log_loss_w1: approx. inverse observed default rate
+  weighted_log_loss_imbalance_rationale: prevent metric dominated by majority class
+  FocalLoss_formula: FL = -(1/N) sum_i alpha_i (1 - p_{t,i})^gamma log(p_{t,i})  # Eq. (B.4)
+  focal_loss_gamma: 2.0  # Eq. (B.4)
+  focal_loss_alpha: 0.25  # Eq. (B.4)
+  focal_loss_p_t_i_definition: p_{t,i} = p_hat_i if y_i = 1 else 1 - p_hat_i
+  focal_loss_alpha_i_definition: alpha_i = alpha if y_i = 1 else 1 - alpha
+  focal_loss_reference: Lin et al. (2017)
+  focal_loss_rationale: concentrates evaluation on borderline cases
+  log_loss_epsilon: 1.0e-12
+
+# --------------------------------------------------------------------------
+# 20. Paired DeLong tests with Holm-Bonferroni adjustment (Section 4.2)
+# --------------------------------------------------------------------------
+statistical_testing:
+  AUC_comparison_test: paired_DeLong  # Section 4.2
+  AUC_comparison_test_two_sided: true  # Section 4.2
+  DeLong_reference: DeLong et al. (1988)
+  multiplicity_correction: Holm_Bonferroni  # Section 4.2
+  n_comparisons_pre_specified: 2
+  comparisons:
+  - Functional vs Logistic
+  - Functional vs XGBoost
+  significance_level_alpha: 0.05  # Section 4.2
+  comparisons_pre_specified_before_results: true  # Section 4.2
+  reported_test_statistics:
+  - DeltaAUC
+  - Z_statistic
+  - raw_p_value
+  - adjusted_p_value
+  p_values_two_sided: true
+
+# --------------------------------------------------------------------------
+# 21. Alternative trajectory bases (Appendix E)
+# --------------------------------------------------------------------------
+alternative_basis:
+  alternative_basis_families:  # Appendix E
+  - Fourier
+  - LocalPolynomial
+  - Mixed
+  held_constant:
+  - L
+  - REML_lambda_beta
+  - forward_selection
+  - winsorization
+  - aggregation_levels
+  coefficient_basis_dim_L: 5
+  mixed_basis_selection_rule: per_variable_choice_Fourier_or_local_polynomial
+  mixed_selection_collapsed_to: Fourier
+  mixed_coincides_with_fourier: true
+  performance_impact: not_remarkable
+  performance_target_benchmark_splines_AUC: 0.8996  # Table E.8; Appendix E
+  performance_target_fourier_AUC: 0.8989
+  performance_target_local_polynomial_AUC: 0.8984
+  performance_target_mixed_AUC: 0.8989
+  Fourier_basis_dim: 5
+  local_polynomial_bandwidth: 6 months (M_j/2, midpoint bandwidth)
+
+# --------------------------------------------------------------------------
+# 22. Month-end ablation (Section 4.2, Table 5)
+# --------------------------------------------------------------------------
+month_end_ablation:
+  ablation_type: month_end_only_retention  # Section 4.2
+  retention_rule: tau_{k_m}^{(m)} = m  # Section 4.2
+  n_points_per_month: 1
+  basis_families_unchanged:
+  - cubic_B_spline
+  - mean_spline
+  coefficient_basis_dim_L: 5
+  lambda_X_grid_unchanged: [0.0, 0.0001, 0.001, 0.01, 0.1, 1.0]
+  lambda_beta_selection_unchanged: REML
+  forward_selection_unchanged: true
+  trajectory_K_rule_under_ablation: 'K_i = #{anchors in branch window} + 2 = M_j + 2 for cubic B-splines (boundary multiplicity q=4, simple interior knots at each anchor); for mean splines K_i = M_j'
+  expected_AUC_ablated: 0.892  # Table 5
+  expected_AUC_full_functional: 0.8996  # Table 3
+  expected_AUC_standard_logistic: 0.8902  # Table 3
+  expected_DeLong_p_ablated_vs_logistic: 0.4052  # Table 5
+  expected_DeLong_Z_ablated_vs_logistic: 0.832
+  expected_DeltaAUC_ablated_vs_logistic: 0.0019
+  conclusion: intra_monthly_information_is_the_driving_factor (~81% of the AUC gain attributable to intra-monthly data)
+
+# --------------------------------------------------------------------------
+# 23. Out-of-time application (Section 4.3)
+# --------------------------------------------------------------------------
+oot_application:
+  OOT_frozen_parameters: true  # Section 4.3
+  OOT_re_estimate_winsorization: false
+  OOT_re_estimate_lambda_X: false
+  OOT_re_estimate_lambda_beta: false
+  OOT_re_estimate_variable_selection: false
+  OOT_re_estimate_basis: false
+  OOT_re_estimate_xgboost_hyperparameters: false
+  OOT_refit_gearing_floor: false
+  OOT_preparation_sequence:
+  - construct credit behavior variables from A, B, C
+  - map to relative-time axis (Algorithm 1)
+  - winsorize with frozen training percentiles
+  - aggregate with frozen levels
+  OOT_metrics:
+  - AUC
+  - Brier
+  - LogLoss
+  - WeightedLogLoss
+  - FocalLoss
+  OOT_testing: paired_DeLong_two_sided_Holm_Bonferroni
+  OOT_comparisons_pre_specified:
+  - Functional vs Logistic
+  - Functional vs XGBoost
+  expected_OOT_AUC_functional: 0.8901  # Table 6
+  expected_OOT_AUC_logistic: 0.8823
+  expected_OOT_AUC_xgboost: 0.8852
+  expected_OOT_DeltaAUC_functional_vs_logistic: 0.0078  # Table 7
+  expected_OOT_DeltaAUC_functional_vs_xgboost: 0.0049
+  expected_OOT_DeLong_p_functional_vs_logistic: <0.0001
+  expected_OOT_DeLong_p_functional_vs_xgboost: 0.0709
+  ranking_preserved_oot: true  # Section 4.3
+  AUC_declines_oot: true  # Section 4.3
+
+# --------------------------------------------------------------------------
+# 24. Resolution registry: choices for what the paper leaves unstated
+# --------------------------------------------------------------------------
+resolutions:
+  random_seed_split:
+    value: 42
+    rationale: placeholder; any fixed value
+  random_seed_sampling:
+    value: 42
+    rationale: placeholder
+  random_seed_bootstrap:
+    value: 42
+    rationale: placeholder
+  log_loss_epsilon:
+    value: 1.0e-12
+    rationale: standard numerical guard
+  missing_value_handling:
+    value: no_imputation; ledger-derived reconstruction is deterministic
+    rationale: avoids fabrication
+  winsorization_ordering_relative_to_relative_time:
+    value: after relative-time map (Step H); before Stage-1 spline fit (Step M)
+    rationale: consistent with §4's 'before estimating functional coefficients in (12)'
+  solver_convergence_tolerance:
+    value: 1.0e-10
+    rationale: standard for penalized IRLS
+  numerical_integration_scheme:
+    value: Gauss-Legendre, n=5 per knot interval
+    rationale: exact for cubic polynomial products
+  forward_selection_tie_breaking:
+    value: first in canonical candidate order
+    rationale: determinism; prevents nondeterministic selection
+  trajectory_basis_dim_K:
+    value: K_i = m_i + 2 (cubic B-spline; simple interior knots; q=4 boundary multiplicity)
+    rationale: standard B-spline dimension counting rule
+  mean_spline_definition:
+    value: monthly indicator basis on (0, M_j]; one indicator per month; K_i = M_j
+    rationale: matches the mean-of-month semantics of the name
+  coefficient_basis_form_varphi:
+    value: cubic B-spline on (0, M_j] with 1 interior knot at M_j/2 and 4 boundary knots repeated; L=5
+    rationale: matches L=5 and is reproducible
+  J_per_borrower:
+    value: true
+    rationale: knot-at-each-observation implies K_i ≠ K_j
+  household_aggregation_time_indexed:
+    value: true
+    rationale: HHD is SCD-2; matches Eq. (4)'s time-varying n_l(t)
+  materiality_thresholds_criterion_1_3_6:
+    value: inherited via DEF.criterion_code from institution's DEF; not recomputed
+    rationale: thresholds not stated; recomputation impossible
+  unlikeliness_to_pay_operationalization:
+    value: inherited via DEF.criterion_code
+    rationale: judgemental; not recomputable
+  default_event_semantics:
+    value: crossing_only
+    rationale: matches literal §2.4 reading; excludes already-defaulted borrowers via exclusion flag
+  exclude_already_in_default_at_T:
+    value: true
+    rationale: IRB cohort hygiene
+  apply_cure_logic:
+    value: false
+    rationale: literal §2.4 reading; no cure logic in the manuscript
+  XGBoost_selected_hypervalues:
+    max_depth: 6
+    learning_rate: 0.05
+    subsample_ratio: 0.8
+    num_boost_rounds: 500
+    rationale: placeholders pending grid tuning on validation AUC
+  Fourier_basis_dim:
+    value: 5
+    rationale: matches L; comparable dimension
+  local_polynomial_bandwidth:
+    value: M_j/2
+    rationale: midpoint bandwidth on the branch horizon
+  split_stratified_by_default:
+    value: false
+    rationale: matches 'divided randomly' literal wording
+  holiday_calendar:
+    value: Danish banking-holiday set; DELIVERED VIA CAL table
+    rationale: required for the 19–23 banking-days invariant
+  calendar_coverage_window:
+    value: 2016-08-31 to 2025-12-31
+    rationale: earliest M=12 lookback to latest 12-month label horizon
+  C_zero_case_in_utilization:
+    value: U := 0 when C==0 and A==2
+    rationale: closed credit account; no utilization defined
+  C_zero_case_in_relative_overdraft:
+    value: R := 0 when C_l==0
+    rationale: no aggregate credit line
+  trajectory_K_rule_under_ablation:
+    value: K_i = M_j + 2 (cubic)
+    rationale: month-end-only observations imply M_j anchors
+  boundary_knot_multiplicity:
+    value: 4
+    rationale: standard cubic B-spline boundary condition
+  coefficient_basis_interior_knot_count:
+    value: 1
+    rationale: yields L = q + n_interior = 5
+  sampling_date_support:
+    value: uniform over eligible month-ends
+    rationale: natural reading of 'randomly assigned end-of-month'
+  oot_sampling_procedure:
+    value: same as development
+    rationale: consistency with §4.3 freeze discipline
+  oot_label_horizon_needs_data_through:
+    value: '2025-12-31'
+    rationale: OOT ends 2024-12-31, plus 12-month horizon
+  m_M_is_month_containing_T:
+    value: true
+    rationale: corollary of τ_{k_M}^{(M)}=M
+  cohort_retention_rule:
+    value: min_history AND not-already-default AND not-attrit-before-T
+    rationale: IRB cohort hygiene
+  winsorization_applies_to_all_values:
+    value: true
+    rationale: thresholds at T_l applied to all values in the trajectory
+
+# --------------------------------------------------------------------------
+# 25. Language-model settings (not applicable: the study uses none)
+# --------------------------------------------------------------------------
+llm_configuration:
+  llm_used_in_study: false
+  llm_used_rationale: The study is a classical statistical-learning pipeline (functional data analysis, penalized splines, penalized logistic MLE via REML, bootstrap inference, paired DeLong testing, gradient-boosted trees). No language-model component exists in the methodology, estimation, or evaluation.
+  llm_names: null
+  llm_names_count: 0
+  llm_api_keys_present: false
+  llm_settings:
+    model: NOT_APPLICABLE
+    temperature: NOT_APPLICABLE
+    top_p: NOT_APPLICABLE
+    max_tokens: NOT_APPLICABLE
+    frequency_penalty: NOT_APPLICABLE
+    presence_penalty: NOT_APPLICABLE
+    stop_sequences: NOT_APPLICABLE
+    seed: NOT_APPLICABLE
+    response_format: NOT_APPLICABLE
+    streaming: NOT_APPLICABLE
+    system_prompt: NOT_APPLICABLE
+    context_window: NOT_APPLICABLE
+    retrieval_augmented: NOT_APPLICABLE
+    tool_calling: NOT_APPLICABLE
+  prompt_templates:
+    system_prompt: NOT_APPLICABLE — no system prompt exists; the study is quantitative.
+    user_prompt_template: NOT_APPLICABLE — no prompts; inputs are numeric DataFrames.
+    extraction_prompt_template: NOT_APPLICABLE — data are structured warehouse tables.
+    classification_prompt_template: NOT_APPLICABLE — labels are computed deterministically from DEF criteria.
+    few_shot_examples: NOT_APPLICABLE — no language-model inference.
+    chain_of_thought_template: NOT_APPLICABLE.
+    output_schema_prompt: NOT_APPLICABLE — outputs are scalar probabilities in (0,1).
+  prompt_template_count: 0
+
+# --------------------------------------------------------------------------
+# 26. Neural-network architectures (cited by the paper, none implemented)
+# --------------------------------------------------------------------------
+network_architecture_parameters:
+  neural_network_implemented: false
+  neural_network_implemented_rationale: 'Implemented models: functional logistic regression (linear in the functional predictors), standard logistic regression (linear in 50 scalar features), XGBoost (gradient-boosted decision-tree ensemble). None is a neural network.'
+  neural_architectures_named:
+    A1_CNN:
+      citation: Kvamme et al. (2018), Expert Systems with Applications 102, 207-217
+      inputs_per_paper: daily account balances as raw inputs
+      processes_per_paper: convolutional neural network
+      outputs_per_paper: NOT_SPECIFIED in the paper
+      architecture_parameters_disclosed: null
+    A2_LSTM:
+      citation: Ala'raj et al. (2021), Journal of Big Data 8, 69 (title says 'bidirectional LSTM')
+      inputs_per_paper: monthly credit card information
+      processes_per_paper: LSTM neural network
+      outputs_per_paper: missed-payment prediction
+      architecture_parameters_disclosed: null
+    A3_Siamese:
+      citation: Kwon et al. (2025), Expert Systems with Applications 259, 125327 (title says 'multi-task Siamese neural network')
+      inputs_per_paper: behavioral/portfolio-monitoring setting
+      processes_per_paper: multi-task Siamese neural network
+      outputs_per_paper: credit scoring performance and stability
+      architecture_parameters_disclosed: null
+    A4_generic_NN:
+      citation: Khandani et al. (2010); Xia et al. (2017); Addo et al. (2018)
+      inputs_per_paper: borrower characteristics
+      processes_per_paper: neural networks, deep learning
+      outputs_per_paper: borrower-level default risk
+      architecture_parameters_disclosed: null
+  neural_architectures_named_count: 4
+  layer_count: NOT_APPLICABLE
+  hidden_layer_widths: NOT_APPLICABLE
+  activation_functions: NOT_APPLICABLE
+  convolutional_kernel_sizes: NOT_APPLICABLE
+  pooling_parameters: NOT_APPLICABLE
+  recurrent_gating_equations: NOT_APPLICABLE
+  hidden_state_dimensions: NOT_APPLICABLE
+  bidirectionality: NOT_APPLICABLE
+  siamese_branch_sharing: NOT_APPLICABLE
+  attention_mechanism: NOT_APPLICABLE
+  dropout_rate: NOT_APPLICABLE
+  normalisation_scheme: NOT_APPLICABLE
+  skip_connections: NOT_APPLICABLE
+  embedding_dimensions: NOT_APPLICABLE
+  implemented_architectures:
+    C1_functional_logistic: linear in functional predictors; primary proposed model
+    C2_standard_logistic: linear in 50 scalar features; regulatory baseline
+    C3_xgboost: gradient-boosted decision-tree ensemble; ML benchmark
+    C4_month_end_functional: diagnostic ablation retaining month-end anchors only
+    C5_alternative_basis_functional: robustness variants with Fourier / LP / mixed bases
+  implemented_architectures_count: 5
+
+# --------------------------------------------------------------------------
+# 27. Model training parameters
+# --------------------------------------------------------------------------
+network_training_parameters:
+  neural_network_training_used: false
+  optimizer: NOT_APPLICABLE
+  learning_rate_schedule: NOT_APPLICABLE
+  batch_size: NOT_APPLICABLE
+  epochs: NOT_APPLICABLE
+  loss_function_neural: NOT_APPLICABLE
+  weight_initialisation: NOT_APPLICABLE
+  gradient_clipping: NOT_APPLICABLE
+  early_stopping: NOT_APPLICABLE
+  regularisation_neural: NOT_APPLICABLE
+  augmentation: NOT_APPLICABLE
+  xgboost_training:
+    training_dataset: training
+    tuning_dataset: validation
+    tuning_criterion: validation_AUC
+    feature_input: all 50 scalar features simultaneously
+    boosting_rounds: TUNED (see resolutions.XGBoost_selected_hypervalues)
+    learning_rate: TUNED (see resolutions.XGBoost_selected_hypervalues)
+    max_depth: TUNED (see resolutions.XGBoost_selected_hypervalues)
+    subsample_ratio: TUNED (see resolutions.XGBoost_selected_hypervalues)
+    implicit_selection: tree construction
+  functional_logistic_training:
+    solver: penalized IRLS
+    smoothing_selection: REML (Wood 2011, 2017)
+    roughness_penalty: b^T S b
+    coefficient_basis_dim_L: 5
+    trajectory_smoothing_grid: [0.0, 0.0001, 0.001, 0.01, 0.1, 1.0]
+    convergence_tolerance: 1.0e-10
+    max_iterations: 100
+    initialisation: unpenalized logistic fit on X_tilde
+  standard_logistic_training:
+    solver: standard logistic MLE
+    convergence_tolerance: 1.0e-10
+    penalty: none
+
+# --------------------------------------------------------------------------
+# 28. Plot construction (Figures 1 to 4, C.5, D.6 and D.7)
+# --------------------------------------------------------------------------
+plot_construction_parameters:
+  figure_1:
+    caption: Visual illustration of when different information categories are available for retail borrowers.
+    type: horizontal timeline schematic
+    axis_ticks:
+    - Transfer
+    - Loan Origination (t_0)
+    - Sampling (T)
+    - Default (t_D)
+    - Recovery
+    highlighted_tick: Sampling (T); orange
+    segments:
+    - span: Transfer -> t_0
+      colour: dark blue
+      callout: 'Category 1: Pre-Loan Origination — Transactional data; advisor meetings'
+    - span: t_0 -> T
+      colour: light blue
+      callout: Category 2 & 3 pointers
+    - span: T -> Recovery
+      colour: continuous gray
+      callout: Category 3 pointer
+    callouts:
+      Category_1: Transactional data; General information from advisor meetings (arrow Transfer→t_0)
+      Category_2: Tax, loan-application, advisor information (arrow → t_0)
+      Category_3: 'Credit behavior; advisor information [sic: original typo ''adivor'']'
+  figure_2:
+    caption: Illustrations of the balance and credit paths of individual borrowers. Borrowers A, B, C normal; Borrower D defaults within the coming year. Y-axis deliberately hidden.
+    layout: 2 x 2 grid of time-series plots
+    x_axis:
+      label: Date
+    y_axis:
+      hidden: true
+    series:
+    - name: B_l(t)
+      colour: blue
+      style: line
+      legend_label: B_l(t)
+    - name: -C_l(t)
+      colour: red
+      style: line
+      legend_label: -C_l(t)
+    panels:
+      top_left:
+        borrower: A (normal)
+        x_range: Jan–Nov
+        shape: monthly sawtooth spikes, balance above -C_l, gentle upward step in -C_l
+      top_right:
+        borrower: B (normal)
+        x_range: Feb–Jan
+        shape: bi-weekly jumps in balance, stepwise-increasing -C_l, small downward tick at far right
+      bottom_left:
+        borrower: C (normal)
+        x_range: Nov–Sep
+        shape: flat -C_l with two large downward steps (additional loans) mirrored by balance drops
+      bottom_right:
+        borrower: D (default)
+        x_range: Mar–Feb
+        shape: monthly spikes dropping to near -C_l on first banking day; little buffer through month
+  figure_3:
+    caption: The median balance across all borrowers. Y-axis deliberately hidden.
+    x_axis:
+      label: Date
+      range:
+      - Jan 2017
+      - Feb 2019
+    y_axis:
+      label: Balance
+      tick_values: hidden
+    shaded_bands:
+      legend_key: Month Type
+      January:
+        colour: light green
+      Quarter Start:
+        colour: light blue
+        months:
+        - April
+        - July
+        - October
+    features_to_reproduce:
+    - 'monthly spikes: rise at end-of-month, drop at start-of-month, decline mid-month'
+    - lower troughs at quarter starts
+    - exceptionally deep troughs in Jan 2017, Jan 2018, Jan 2019
+    - overall upward trend
+    rationale_for_median: wealthy borrowers would skew averages
+  figure_4:
+    caption: The beta_hat functions for each of the three functional variables
+    layout: three vertically stacked panels
+    x_axis_convention: Months before observation (T)
+    y_axis:
+      label: beta(t)
+      label_placement: centred beside middle panel
+    series:
+    - name: beta_hat(t)
+      colour: dark blue
+      style: curve
+    - name: zero reference
+      colour: red
+      style: horizontal line
+    - name: 90% bootstrap band
+      colour: darker gray
+      style: shaded
+    - name: 95% bootstrap band
+      colour: lighter gray
+      style: shaded
+    bootstrap_parameters:
+      n_refits: 1500
+      bands: pointwise 90% and 95%
+      lambda_beta: held fixed at full-training REML
+    panels:
+      top:
+        variable: Gearing
+        x_range: T-9 to T
+        shape: positive throughout, hump at T-4, dips to near zero at T-7 and T-2, sharply positive at T
+      middle:
+        variable: Relative Overdraft
+        x_range: T-12 to T
+        shape: slightly positive/near zero early, curving downward to sharply negative at T; narrower bands T-7 to T-4
+      bottom:
+        variable: Available Funds
+        x_range: T-3 to T
+        shape: slightly positive at T-3, crosses zero at T-2, clearly negative at T with upper 95% band just below zero
+  figure_C_5:
+    caption: The median customer-specific daily lags of the balance
+    x_axis:
+      label: Date
+      range:
+      - Jan 2017
+      - Feb 2019
+    y_axis:
+      label: Median Balance Change
+      tick_shown: only at 0
+    shaded_bands:
+      January: light green
+      Quarter Start: light blue
+    features:
+    - narrow oscillation around zero within month
+    - sharp upward spikes on last banking day
+    - sharp downward spikes on first banking day (largest in January, amplified at quarter starts)
+    - no overall trend
+  figure_D_6:
+    caption: The median credit across all borrowers
+    x_axis:
+      label: Date
+      range:
+      - Jan 2017
+      - Feb 2019
+    y_axis:
+      label: Median Credit
+      numeric_ticks: hidden
+    shaded_bands:
+      January: light green
+      Quarter Start: light blue
+    features:
+    - irregular upward drift
+    - flat plateaus (late 2017 to early 2018)
+    - brief narrow up-spike around May 2018
+    - sharper upward steps mid-2018
+    - no monthly/quarterly cycle
+  figure_D_7:
+    caption: Median credit change
+    subfigure_a:
+      caption: Median credit change across all borrowers
+      y_axis:
+        tick_shown: only at 0
+      series:
+      - note: flat at 0 throughout
+    subfigure_b:
+      caption: Median credit change across loan accounts
+      series:
+      - note: zero on most days with sharp downward spikes at quarter-start months
+      - note: deep spike at far right
+      - note: smaller monthly downward drops
+  export_format: PDF vector; PNG at DPI>=300 for visual diff against the manuscript
+
+# --------------------------------------------------------------------------
+# 29. Essential methodological notes
+# --------------------------------------------------------------------------
+essential_methodological_notes:
+  notes_target_and_labeling:
+  - Default definition illustrative only; paper explicitly disclaims regulatory-compliance authority. [STATED §2.1]
+  - Y_l = 1 iff any of seven EBA criteria fires in (T_l, T_l+12mo]. Half-open at left. [STATED §2.4]
+  - Borrowers with <12 months history excluded; separate companion model required. [STATED §2.4]
+  - 'Resolution added in this revision: defensively exclude borrowers who have already reached first default at T_l; also use DEF.default_event_semantics = crossing_only and apply_cure_logic = False.'
+  notes_sampling_and_alignment:
+  - End-of-banking-day sampling is deliberate; neutralizes 02:00–04:00 batch artifact; matches 90-DPD end-of-day; compresses ~5,255 tx/yr to ~250 obs/yr. [STATED §2.5]
+  - Relative time tau_j^(m) = j/k_m + (m-1) uniquely fixes last-banking-day-index pathology. Does NOT fix unequal month lengths — FDA handles that. [STATED §3.2]
+  - Last banking day of every month maps exactly to tau = m; first banking day does NOT align across borrowers (k_m ∈ [19,23]). [STATED §3.2]
+  notes_winsorization:
+  - Percentiles computed cross-sectionally at T_l (not point-wise). [STATED §4]
+  - Thresholds computed on training only, frozen for validation, test, OOT. [STATED §4]
+  - 'Ordering resolved in this revision: after Step H (relative-time map); before Step M (Stage-1 spline fit).'
+  notes_estimation:
+  - 'Unpenalized ML inadmissible: likelihood ''can be increased by fitting noise''; unstable coefficient function. [STATED §3.1.2]'
+  - 'Smoothing selection: REML (not CV). [STATED §3.1.2]'
+  - L = 5 fixed (computational reason; no sensitivity tested). [STATED §4.1.3]
+  - Ordinary Wald test anti-conservative under the roughness penalty — use Wood (2013) shrinkage-adjusted whole-function test. [STATED §3.1.3]
+  - Reported p-values and bands conditional on lambda_beta; bands pointwise not simultaneous. [STATED §3.1.3, §4.1.3]
+  notes_selection:
+  - Forward selection, validation AUC, 0.05 pp stopping rule. [STATED §4.1]
+  - No nested CV; validation reused for selection and XGBoost tuning; 5-fold CV check reported inert. [STATED §4.1.2]
+  - Selected scalar and functional variable sets differ in horizon/level pairs — a finding, not transcription error. [STATED Tables 1-2]
+  - 'XGBoost receives only scalar features — untested corner: functional design + tree ensemble. [IMPLIED]'
+  notes_interpretation:
+  - beta_hat(t) not read pointwise; only int beta(t) X(t) dt matters. [STATED §4.1.3]
+  - Available-funds sign-crossing is a contrast-of-levels operator — two borrowers with same L(T) are separated. Snapshot M=0 cannot express this. [STATED §4.1.3]
+  - Month-end-only functional model not different from standard logistic (p=0.4052); improvement driven by intra-monthly info, not functional machinery. [STATED §4.2]
+  notes_oot:
+  - All development-selected parameters frozen for OOT. Nothing is refit, not even the gearing floor. [STATED §4.3]
+  - 13-month gap (2019-12-31 to 2021-01-31) straddles the pandemic; not discussed. [UNSTATED]
+  - Ranking preserved out-of-time. [STATED §4.3]
+  notes_metric_dependence:
+  - 'In-time: functional wins AUC, Brier, weighted log loss, focal loss; log loss tie. Out-of-time: XGBoost wins Brier and log loss; functional retains AUC, weighted log loss, focal loss. Metric dependence is structural (proper scoring rules are calibration-sensitive; AUC is threshold-free ranking). [STATED Tables 3, 6]'
+  - No classification threshold anywhere; AUC is primary because regulators rank borrowers into risk classes. [STATED Appendix B]
+
+# --------------------------------------------------------------------------
+# 30. Verification targets (published results, used for comparison only)
+# --------------------------------------------------------------------------
+verification_targets:
+  in_time_test_AUC:
+    functional: 0.8996
+    logistic: 0.8902
+    xgboost: 0.894
+  in_time_test_Brier:
+    functional: 0.007564
+    logistic: 0.007684
+    xgboost: 0.007641
+  in_time_test_LogLoss:
+    functional: 0.0363
+    logistic: 0.0374
+    xgboost: 0.0363
+  in_time_test_WLL:
+    functional: 1.7745
+    logistic: 1.8357
+    xgboost: 1.7814
+  in_time_test_FocalLoss:
+    functional: 0.00657
+    logistic: 0.00687
+    xgboost: 0.00664
+  in_time_Delong_DeltaAUC_functional_vs_logistic: 0.0094  # Table 4
+  in_time_Delong_Z_functional_vs_logistic: 2.569
+  in_time_Delong_adj_p_functional_vs_logistic: 0.0204
+  in_time_Delong_DeltaAUC_functional_vs_xgboost: 0.0056
+  in_time_Delong_Z_functional_vs_xgboost: 1.088
+  in_time_Delong_adj_p_functional_vs_xgboost: 0.2765
+  oot_AUC:
+    functional: 0.8901
+    logistic: 0.8823
+    xgboost: 0.8852
+  oot_Brier:
+    functional: 0.006186
+    logistic: 0.006278
+    xgboost: 0.006146
+  oot_LogLoss:
+    functional: 0.0309
+    logistic: 0.0319
+    xgboost: 0.0306
+  oot_WLL:
+    functional: 1.6877
+    logistic: 1.7264
+    xgboost: 1.6905
+  oot_FocalLoss:
+    functional: 0.00573
+    logistic: 0.00591
+    xgboost: 0.00575
+  oot_Delong_DeltaAUC_functional_vs_logistic: 0.0078  # Table 7
+  oot_Delong_Z_functional_vs_logistic: 4.623
+  oot_Delong_p_functional_vs_logistic: <0.0001
+  oot_Delong_DeltaAUC_functional_vs_xgboost: 0.0049
+  oot_Delong_Z_functional_vs_xgboost: 1.806
+  oot_Delong_p_functional_vs_xgboost: 0.0709
+  month_end_ablation_AUC: 0.892  # Table 5
+  month_end_ablation_Delong_Z: 0.832
+  month_end_ablation_Delong_p: 0.4052
+  selected_scalar_variables:  # Table 1
+  - Intercept — negative, p<0.001
+  - Available funds (Household, M=0) — negative, p<0.001
+  - Gearing (Household, M=6) — positive, p<0.001
+  - Relative overdraft (Borrower, M=12) — negative, p<0.001
+  selected_functional_variables:  # Table 2
+  - Gearing (Household, M=9, cubic B-splines, lambda_X=0.0001) — p<0.001
+  - Relative overdraft (Borrower, M=12, mean splines, lambda_X=0) — p<0.001
+  - Available funds (Household, M=3, cubic B-splines, lambda_X=1) — p<0.001
+  alternative_basis_benchmark_AUC: 0.8996  # Table E.8; Appendix E
+  alternative_basis_fourier_AUC: 0.8989
+  alternative_basis_localpoly_AUC: 0.8984
+  alternative_basis_mixed_AUC: 0.8989
+  implied_default_rate_development: ~0.5-1.0% (inferred from train/test log loss ~0.0363 via no-information entropy H(p_bar); the manuscript does NOT report the default rate directly — this is a derived verification target used to catch label-construction errors, not a manuscript-stated value)
+  implied_default_rate_oot: ~0.4-0.9% (inferred from OOT log loss ~0.0309); manuscript does not report
+  implied_w1_weighted_log_loss_dev: ~100-200 (inverse default rate); manuscript states 'approximately equal to the inverse of the observed default rate' but does not print the value
+
+# --------------------------------------------------------------------------
+# 31. Equation-to-parameter map (24 equations and Algorithm 1)
+# --------------------------------------------------------------------------
+equation_to_parameter_map:
+  Eq (1)  Available funds:
+  - variable_construction.available_funds_formula
+  Eq (2)  Utilization rate:
+  - variable_construction.utilization_rate_formula
+  - account_taxonomy.utilization_indicator_account_type
+  Eq (3)  Overdraft:
+  - variable_construction.overdraft_formula
+  - variable_construction.overdraft_sign_constraint
+  Eq (4)  Borrower aggregation:
+  - aggregation_parameters.borrower_aggregation_formula
+  - account_taxonomy.account_count_symbol
+  Eq (5)  Gearing:
+  - variable_construction.gearing_formula
+  - variable_construction.available_funds_gearing_floor_dkk
+  Eq (6)  Relative overdraft:
+  - variable_construction.relative_overdraft_formula
+  - variable_construction.relative_overdraft_sign_constraint
+  Eq (7)  Functional logistic model:
+  - functional_logistic_model.linear_predictor_form
+  - functional_logistic_model.logit_link
+  Eq (8)  Infinite basis expansion:
+  - functional_basis.basis_families
+  Eq (9)  Truncation K, L:
+  - functional_basis.trajectory_basis_dim_K_rule
+  - functional_logistic_model.coefficient_basis_dim_L
+  Eq (10) B-spline base:
+  - functional_basis.b_spline_base_case
+  - functional_basis.zero_denominator_convention
+  Eq (11) B-spline recursion:
+  - functional_basis.b_spline_recursion
+  - functional_basis.spline_order_q
+  - functional_basis.spline_degree_p
+  Eq (12) Penalized LS for c:
+  - functional_basis.trajectory_penalty_type
+  - functional_basis.lambda_X_grid
+  - functional_basis.knot_placement
+  Eq (13) Substituted predictor:
+  - functional_logistic_model.J_matrix_definition
+  - functional_logistic_model.J_matrix_shape
+  Eq (14) x_tilde_i = J c_hat_i:
+  - functional_logistic_model.x_tilde_definition
+  - functional_logistic_model.coefficient_basis_dim_L
+  Eq (15) Log-likelihood:
+  - functional_logistic_model.log_likelihood_formula
+  - functional_logistic_model.pi_i_formula
+  Eq (16) Roughness penalty S:
+  - functional_logistic_model.S_matrix_definition
+  - functional_logistic_model.roughness_measure
+  Eq (17) Penalized log-likelihood:
+  - functional_logistic_model.penalized_log_likelihood_formula
+  - functional_logistic_model.lambda_beta_selection_method
+  Eq (18) Relative time:
+  - relative_time_algorithm_1.relative_time_formula
+  - relative_time_algorithm_1.relative_time_range
+  - relative_time_algorithm_1.m_index_definition
+  Eq (19) Scalar average:
+  - lookback_horizons.scalar_averaging_formula
+  - lookback_horizons.scalar_snapshot_M0_definition
+  Algorithm 1 Relative time:
+  - relative_time_algorithm_1.required_inputs
+  - relative_time_algorithm_1.month_selection_rule
+  - relative_time_algorithm_1.j_index_definition
+  - relative_time_algorithm_1.k_m_definition
+  Eq (B.1) Brier:
+  - evaluation_metrics.Brier_formula
+  Eq (B.2) LogLoss:
+  - evaluation_metrics.LogLoss_formula
+  Eq (B.3) WeightedLogLoss:
+  - evaluation_metrics.WeightedLogLoss_formula
+  - evaluation_metrics.weighted_log_loss_w1
+  Eq (B.4) FocalLoss:
+  - evaluation_metrics.FocalLoss_formula
+  - evaluation_metrics.focal_loss_gamma
+  - evaluation_metrics.focal_loss_alpha
+  AUC concordance block (unnumbered gather*):
+  - evaluation_metrics.AUC_concordance_formula
+  - evaluation_metrics.C_definition
+  - evaluation_metrics.D_definition
+  - evaluation_metrics.T_definition
