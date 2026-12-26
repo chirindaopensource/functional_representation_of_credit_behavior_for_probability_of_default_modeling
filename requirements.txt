@@ -1,0 +1,114 @@
+# ============================================================================#
+#
+#  A Functional Representation of Credit Behavior for Probability of Default
+#  Modeling
+#
+#  Python package requirements for the complete implementation of the
+#  analytical framework presented in "A Functional Representation of Credit
+#  Behavior for Probability of Default Modeling" by Jonas Brunholm, Bjarne
+#  Højgaard, Thomas D. Nielsen and Orimar Sauri (2026). The framework turns
+#  three daily processes (account type, account balance and credit limit)
+#  into functional credit variables on a common relative-time axis, and
+#  estimates twelve-month default probabilities with a penalized functional
+#  logistic regression.
+#
+#  Core Methodological Components:
+#  • Available funds, utilization rate, overdraft, gearing and relative
+#    overdraft, all derived from three primitive banking-day processes
+#  • Relative-time alignment of banking days across borrowers (Algorithm 1)
+#  • Per-borrower penalized spline smoothing of unequal-length histories
+#  • Functional logistic regression fitted by penalized iteratively
+#    reweighted least squares, with REML choice of the smoothing parameter
+#  • Whole-function tests and pointwise bootstrap bands
+#  • Scalar logistic regression and XGBoost benchmarks
+#  • Paired DeLong tests with Holm-Bonferroni adjustment
+#  • Month-end ablation and out-of-time application
+#
+#  Environment:
+#  • Python 3.14 (verified on Python 3.14.6, Anaconda distribution)
+#  • Every pin below is the version installed in the verified environment
+#  • The standard-library modules of the import block need no entry here
+#
+#  Paper Reference:
+#  Brunholm, J., Højgaard, B., Nielsen, T. D., & Sauri, O. (2026). A
+#  Functional Representation of Credit Behavior for Probability of Default
+#  Modeling. arXiv preprint arXiv:2610.07888.
+#  https://arxiv.org/abs/2610.07888
+#
+#  Author: CS Chirinda
+#  License: MIT
+#  Version: 1.0.0
+#
+# ============================================================================#
+
+# ----------------------------------------------------------------------------
+# Core numerical stack
+# ----------------------------------------------------------------------------
+
+# import numpy as np; from numpy.linalg import LinAlgError;
+# from numpy.polynomial.legendre import leggauss:
+# arrays, seeded generators, linear algebra and Gauss-Legendre quadrature
+numpy==2.4.6
+
+# import pandas as pd; from pandas.api.types import is_bool_dtype,
+# is_numeric_dtype: the seven input tables and every tabular artefact
+pandas==3.0.3
+
+# import pyarrow.parquet as pyarrow_parquet: Parquet artefacts, also used by
+# pandas to read and write them
+pyarrow==23.0.1
+
+# Time-zone database used by pandas (required on Windows)
+tzdata==2026.2
+
+# ----------------------------------------------------------------------------
+# Splines, optimization and statistics
+# ----------------------------------------------------------------------------
+
+# from scipy.interpolate import BSpline; from scipy.linalg import cho_factor,
+# cho_solve; from scipy.optimize import minimize_scalar;
+# from scipy.sparse.csgraph import connected_components;
+# from scipy.special import expit; from scipy.stats import chi2, norm:
+# trajectory bases, penalized least squares, REML, tests and p-values
+scipy==1.18.0
+
+# import statsmodels.api as sm: the standard logistic regression
+statsmodels==0.14.6
+
+# ----------------------------------------------------------------------------
+# Benchmark model and model evaluation
+# ----------------------------------------------------------------------------
+
+# from sklearn.exceptions import ConvergenceWarning;
+# from sklearn.linear_model import LogisticRegression;
+# from sklearn.metrics import roc_auc_score;
+# from sklearn.model_selection import KFold
+scikit-learn==1.9.0
+
+# from xgboost import XGBClassifier: the gradient-boosting benchmark
+xgboost==3.4.1
+
+# import joblib; from joblib import Parallel, delayed: parallel loops
+joblib==1.5.3
+
+# ----------------------------------------------------------------------------
+# Figures
+# ----------------------------------------------------------------------------
+
+# import matplotlib; import matplotlib.dates as mdates;
+# import matplotlib.pyplot as plt; from matplotlib.patches import Rectangle
+matplotlib==3.11.0
+
+# ----------------------------------------------------------------------------
+# Usage example and notebook environment
+# ----------------------------------------------------------------------------
+
+# from faker import Faker: the synthetic borrowers of usage_example.md
+Faker==40.83.0
+
+# import yaml: reads config.yaml in usage_example.md
+PyYAML==6.0.3
+
+# Jupyter front end and kernel for the notebook
+notebook==7.5.7
+ipykernel==6.31.0
